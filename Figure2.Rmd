@@ -1,0 +1,1477 @@
+---
+title: "Figure2"
+output: html_document
+---
+
+
+```{r setup, include=FALSE}
+library(stringr)
+options(max.print = 1000)
+options(stringsAsFactors = FALSE)
+options(scipen = 999)
+library(data.table)
+library(useful)
+library(tibble)
+library(EpiDISH)
+library(corrplot)
+
+```
+
+```{r load resources}
+
+GBM.malignant.profile.names <- c("V4","V5","V6") # V4 is stem-like, V5 is diff2 and V6 is diff1
+non.malignant.profile.names <- c("immune","neuron","glia")
+profile.names <- c(non.malignant.profile.names,GBM.malignant.profile.names)
+```
+
+
+```{r map directories}
+resources.dir <- "<your resource (public datasets) dir here>"
+results.dir <- "<your results dir here>"
+figures.dir <- "<your resource figures here>"
+```
+
+``` {r deconvolution functions}
+### functions
+update_h <- function(v, w, h) {
+  h <- h * ((t(w) %*% v) / (t(w) %*% w %*% h))       # multiplicative, adaptive learning rate
+  # h <- h + 0.001 * ((t(w) %*% v) - (t(w) %*% w %*% h))  # additive, fixed learning rate
+  # h[h<0.001] <- 0.001      # non-negative, not necesssary for multiplicative
+  h <- t(t(h)/colSums(h))  # sum = 1
+  return(h)
+}
+
+update_w <- function(v, w, h) {
+  w <- w * ((v %*% t(h)) / (w %*% h %*% t(h)))       # multiplicative, adaptive learning rate
+  # w <- w + 0.001 * ((v %*% t(h)) - (w %*% h %*% t(h)))  # additive, fixed learning rate
+  # w[w<0.001] <- 0.001   # methylation values > 0, not necesssary for multiplicative
+  w[w>1] <- 1     # methylation values < 1
+  return(w)
+}
+
+cost <- function(v, w, h) sqrt(sum((v - (w %*% h))^2))
+
+loop_hw <- function(v, k, i.max=5000, i.min=50, i.stop=1e-6, seed=123, verbose=FALSE,
+                    w.init=NULL, w.to.preserve=NULL, h.init=NULL, h.fix=FALSE, h.skip=FALSE) {
+ 
+  # estimates w and h for given v:
+  # partial or full w can be supplied for initialization (w.init parameter). NAs will be filled with random values.
+  # some or all w columns can be preserved (w.to.preserve parameter, column indices). if all columns are preserved, only h is estimated.
+  # partial or full h can be supplied for initialization (h.init parameter). NAs will be filled with random values.
+  # h can be preserved (h.fix parameter), only w is estimated.
+  # h can also be preserved only for the first n iterations (h.skip parameter).
+  
+  # initialize w
+  if(is.null(w.init)) w.init <- matrix(NA, nrow=nrow(v), ncol=k)        # create w.init if not supplied
+  if(nrow(w.init)!=nrow(v) | ncol(w.init)!=k) stop("w.init has wrong dimensions")
+  if(length(setdiff(w.to.preserve, seq(k))>0)) stop("w.to.preserve larger than k")
+  w.fix <- all(seq(k) %in% w.to.preserve)
+  
+  set.seed(seed)
+  w.init[is.na(w.init)] <- runif(sum(is.na(w.init)), 0.1, 0.9)          # fill NAs with random values
+  
+  # initialize h
+  if(is.null(h.init)) h.init <- matrix(NA, nrow=k, ncol=ncol(v))        # create h.init if not supplied
+  if(nrow(h.init)!=k) stop("h.init has wrong dimensions (K)")
+  if(ncol(h.init)!=ncol(v)) stop("h.init has wrong dimensions (samples)")
+  
+  set.seed(seed)
+  h.init[is.na(h.init)] <- runif(sum(is.na(h.init)), 0.1, 0.9)          # fill NAs with random values
+
+  # loop
+  w <- w.init
+  h <- h.init
+  c.all <- cost(v, w, h)
+  
+  for(i in seq(i.max)) {
+    if(verbose) message(".", appendLF = FALSE)
+    
+    # update h
+    if(!h.fix & i>h.skip) h <- update_h(v, w, h)
+    
+    # update w
+    if(!w.fix) w <- update_w(v, w, h)
+    if(length(w.to.preserve)) w[, w.to.preserve] <- w.init[, w.to.preserve]
+    
+    # cost
+    c.all <- c(c.all, cost(v, w, h))
+    if(diff(tail(c.all, 2))>0) warning("cost function increase!")
+    
+    # stop criteria
+    if(i >= i.min & -diff(tail(c.all, 2))/tail(c.all, 1) < i.stop) {
+      if(verbose) message(" ", i)
+      break
+    }
+    
+    if(verbose & i %% 50 == 0) message(" ", i) 
+  }
+  
+  # return
+  return(list(v=v, h=h, w=w, wh=w%*%h, c.all=c.all))
+}
+
+
+
+format.TCGA.patient.names.to.short <- function(TCGA.patient.names){
+  # Adjust TCGA tumor name to map to meta data
+  TCGA.project <- unlist(lapply(strsplit(TCGA.patient.names, "-"), function(x) x[1]))
+  TCGA.TSS <- unlist(lapply(strsplit(TCGA.patient.names, "-"), function(x) x[2]))
+  TCGA.participant <- unlist(lapply(strsplit(TCGA.patient.names, "-"), function(x) x[3]))
+  TCGA.sample <- unlist(lapply(strsplit(TCGA.patient.names, "-"), function(x) x[4]))
+  TCGA.patient.names.short <- paste0(TCGA.project,"-",TCGA.TSS,"-",TCGA.participant)
+  return(TCGA.patient.names.short)
+}
+
+format.TCGA.patient.names.to.short2 <- function(TCGA.patient.names){
+  # Adjust TCGA tumor name to map to meta data
+  TCGA.project <- unlist(lapply(strsplit(TCGA.patient.names, "-"), function(x) x[1]))
+  TCGA.TSS <- unlist(lapply(strsplit(TCGA.patient.names, "-"), function(x) x[2]))
+  TCGA.participant <- unlist(lapply(strsplit(TCGA.patient.names, "-"), function(x) x[3]))
+  TCGA.sample <- unlist(lapply(strsplit(TCGA.patient.names, "-"), function(x) x[4]))
+  TCGA.patient.names.short <- paste0(TCGA.project,"-",TCGA.participant)
+  return(TCGA.patient.names.short)
+}
+
+format.TCGA.patient.names.to.short3 <- function(TCGA.patient.names){
+  # Adjust TCGA tumor name to map to meta data
+  TCGA.project <- unlist(lapply(strsplit(TCGA.patient.names, "-"), function(x) x[1]))
+  TCGA.TSS <- unlist(lapply(strsplit(TCGA.patient.names, "-"), function(x) x[2]))
+  TCGA.participant <- unlist(lapply(strsplit(TCGA.patient.names, "-"), function(x) x[3]))
+  TCGA.sample <- unlist(lapply(strsplit(TCGA.patient.names, "-"), function(x) x[4]))
+  TCGA.patient.names.short <- paste0(TCGA.project,"-",TCGA.TSS,"-",TCGA.participant,"-",TCGA.sample)
+  return(TCGA.patient.names.short)
+}
+
+# Normalizes list of states
+normalize.states.to.one <- function(predicted.states, profiles.to.normalize)
+{
+  for (state in profiles.to.normalize){
+    save.colnames<-colnames(predicted.states)
+    predicted.states <- cbind(predicted.states, predicted.states[, state] / rowSums(predicted.states[, profiles.to.normalize]))
+    colnames(predicted.states) <- c(save.colnames, paste0(state, "_normalized"))
+  }
+  return (predicted.states)
+}
+
+```
+
+
+``` {r Deconvolute DKFZ using full profiles to be used for training GBM}
+
+## Get GBM + control deconvolution
+load(paste0(resources.dir,"Bulk_cohorts/DKFZ/capper_glioma_betavalues.RData"))
+a <- read.table(paste0(resources.dir,"Bulk_cohorts/DKFZ/idat2name_capper_glioma.txt"))
+colnames(b) <- a$V1[match(colnames(b), a$V2)]
+remaining.capper <- b
+remaining.a <- a
+
+## load imputed b
+load(paste0(resources.dir,"Bulk_cohorts/DKFZ/cappergasp_betavalues.RData"))
+a <- read.table(paste0(resources.dir,"Bulk_cohorts/DKFZ/idat2name.txt"))
+colnames(b) <- a$V1[match(colnames(b), a$V2)]
+
+# Filter to only GBMs
+GBM.samples <- cbind(b[, !grepl("GBM", colnames(b))],remaining.capper[, colnames(remaining.capper)[grep("GBM|IDH", colnames(remaining.capper))]])
+GBM.samples <- as.data.frame(GBM.samples)
+patient.names <- colnames(GBM.samples)
+GBM.samples <- tibble::rownames_to_column(GBM.samples, "probe")
+
+
+meta.profiles <- read.table(file = paste0("/Results/publish/meta_profiles_full.csv"))
+colnames(meta.profiles) <- c(profile.names,"probe")
+
+
+# Merge profile, samples and annotation
+GBM.samples <- as.data.table(merge(meta.profiles, GBM.samples, by.x ="probe", by.y = "probe", all = FALSE))
+
+# remove genotyping probes, if they are in the data
+GBM.samples <- GBM.samples[grepl("^cg", GBM.samples$probe), ]  
+
+# Separate again to patients and profiles
+profiles.n.patients.names <- c(patient.names,profile.names)
+GBM.samples.no.na <- GBM.samples[complete.cases(GBM.samples[, ..profiles.n.patients.names]), ]
+cell.type.encoding.no.na <- GBM.samples.no.na[, ..profile.names]
+DKFZ.patients <- GBM.samples.no.na[, ..patient.names]
+
+
+meta.profiles <- as.data.frame(cell.type.encoding.no.na)
+rownames(meta.profiles) <- GBM.samples.no.na$probe
+keep <- colnames(meta.profiles)[1:(length(colnames(meta.profiles)))]
+meta.profiles <- meta.profiles[,keep]
+
+DKFZ.patients <- as.data.frame(DKFZ.patients)
+rownames(DKFZ.patients) <- GBM.samples$probe
+DKFZ.patients <- DKFZ.patients[,patient.names]
+
+
+estF <- readRDS(file = "/DKFZ_GBM_LGG_deconvoluted_full_profiles.rds")
+
+DKFZ.deconvoluted <- estF
+DKFZ.purity.estimate <- rowSums(DKFZ.deconvoluted[,GBM.malignant.profile.names])
+
+# Get controls that are clean tissues (or as clean as possible)
+DKFZ.controls <- DKFZ.patients[, !grepl("GBM", colnames(DKFZ.patients))]
+DKFZ.controls <- DKFZ.controls[, !grepl("IDH", colnames(DKFZ.controls))]
+DKFZ.controls <- DKFZ.controls[, !grepl("CONTR_INFLAM", colnames(DKFZ.controls))]
+DKFZ.controls <- DKFZ.controls[, !grepl("CONTR_REACT", colnames(DKFZ.controls))]
+
+```
+
+``` {r purity for DKFZ}
+
+
+
+# Filter to GBMs only
+DKFZ.GBM.deconvoluted <- as.data.frame(DKFZ.deconvoluted[grepl("GBM|CONTR_INFLAM|CONTR_REACT", rownames(DKFZ.deconvoluted)),])
+DKFZ.GBM.deconvoluted$predicted_purity <- unname(rowSums(DKFZ.GBM.deconvoluted[, GBM.malignant.profile.names]))
+
+# Read Capper et al supp for purity
+Capper.Table2 <- read.table("/resources/Capper/Capper_et_alTable2.txt", sep = "\t")
+colnames(Capper.Table2) <- Capper.Table2[1,]
+Capper.Table2 <- Capper.Table2[-1,]
+
+DKFZ.GBM.deconvoluted$reported.purity <- unlist(plyr::mapvalues(rownames(DKFZ.GBM.deconvoluted), from=Capper.Table2$Case, to=Capper.Table2$`Estimated tumour purity according to TCGA / Ceccarelli et al. 2016`, warn_missing=F))
+DKFZ.GBM.deconvoluted$reported.purity <- (as.numeric(sub("%", "", DKFZ.GBM.deconvoluted$reported.purity)) / 100)
+
+# Predicted purity vs reported purity
+corr.value <- cor(DKFZ.GBM.deconvoluted$predicted_purity,DKFZ.GBM.deconvoluted$reported.purity, method = "pearson", use="complete.obs")
+ggplot(DKFZ.GBM.deconvoluted, aes(x=predicted_purity, y=reported.purity)) + geom_point(size = 3,color = "black")+ theme_minimal() + 
+  ylab("Classifier reported purity") + xlab("Deconvoluted predicted purity") + ggtitle(paste0("Purity of DKFZ GBM samples\ncorr = ",sprintf("%.2f", corr.value)))
+ggsave(paste0("/Figures/Figure2/DKFZ_purity_GBMs.pdf"), width = 6, height = 4)
+
+```
+
+``` {r deconvolute TCGA}
+
+# Load profiles
+meta.profiles <- read.table(file = paste0("/Results/publish/meta_profiles_full.csv"))
+colnames(meta.profiles) <- c(profile.names,"probe")
+
+# Load beta values
+TCGA.beta<-as.data.frame(readRDS("/datasets/tcga/GBM_and_LGG/tcga_689samples.05312023.beta.rds"))
+TCGA.beta <- as.data.frame(TCGA.beta)
+TCGA.beta <- tibble::rownames_to_column(TCGA.beta, "probe")
+
+# Merge profile, samples and annotation
+TCGA.bulk <- as.data.table(merge(meta.profiles, TCGA.beta, by.x ="probe", by.y = "probe", all = FALSE))
+
+# remove genotyping probes, if they are in the data
+TCGA.bulk <- TCGA.bulk[grepl("^cg", TCGA.bulk$probe), ]  
+
+# Translate idat files to patients
+map.idat.to.TCGA.identifiers <- read.table("/resources/TCGA/tcga_gbmlgg_689samples_pred.csv", sep = ",", header = 1)
+colnames(TCGA.bulk) <-unlist(plyr::mapvalues(colnames(TCGA.bulk), from=map.idat.to.TCGA.identifiers$IDAT, to=map.idat.to.TCGA.identifiers$TCGA.identifier, warn_missing=F))
+
+# Prepare input by matching meta profiles and patient DNAme
+profiles.n.patients.names <- c(names(TCGA.bulk)[grep("TCGA", names(TCGA.bulk))],profile.names)
+TCGA.bulk.no.na <- TCGA.bulk[complete.cases(TCGA.bulk[, ..profiles.n.patients.names]), ]
+cell.type.encoding.no.na <- TCGA.bulk.no.na[, ..profile.names]
+TCGA.patients <- TCGA.bulk.no.na[, grep("TCGA", names(TCGA.bulk.no.na)), with = FALSE]
+
+
+meta.profiles <- as.data.frame(cell.type.encoding.no.na)
+rownames(meta.profiles) <- TCGA.bulk.no.na$probe
+keep <- colnames(meta.profiles)[1:(length(colnames(meta.profiles)))]
+meta.profiles <- meta.profiles[,keep]
+
+TCGA.patients <- as.data.frame(TCGA.patients)
+rownames(TCGA.patients) <- TCGA.bulk.no.na$probe
+keep <- colnames(TCGA.patients)[1:(length(colnames(TCGA.patients)))]
+TCGA.patients <- TCGA.patients[,keep]
+
+Estimates.rpc <-epidish(as.matrix(TCGA.patients), ref.m = as.matrix(meta.profiles), method = "RPC", maxit = 2000) 
+saveRDS(Estimates.rpc$estF, file = "/TCGA_GBM_deconvoluted_full_profiles.rds")
+```
+
+
+
+``` {r Purity for TCGA }
+
+library(openxlsx)
+
+d1 <- openxlsx::read.xlsx("/Tables/Ceccarelli_reformat.vh240416.xlsx")
+
+estF <- readRDS(file = "TCGA_GBM_deconvoluted_full_profiles.rds")
+
+TCGA.predicted.purity <- fread("/resources/TCGA/TCGA_purity.csv")
+
+library(reshape2)
+# DNAme predictions
+meta.profile.names <- c("V4","V5","V6")
+predicted.cell.types <- (estF)
+method_name <- "method"
+
+# Sum all malignant state predictions to get over all malignant score
+# (there has to be more intelligent way to sum up the malignant profiles)
+save.colnames <- colnames(predicted.cell.types)
+save.rownames <- rownames(predicted.cell.types)
+predicted.cell.types <- as.data.table((predicted.cell.types))
+predicted.cell.types$malignant <- rowSums(predicted.cell.types[, ..meta.profile.names])
+predicted.cell.types <- as.data.table(t(predicted.cell.types))
+colnames(predicted.cell.types) <- save.rownames
+predicted.cell.types <- cbind(type=c(save.colnames, "malignant"), predicted.cell.types)
+
+melted.predicted.cell.types <- reshape2::melt(predicted.cell.types, id.vars = "type")
+colnames(melted.predicted.cell.types) <- c("type","sample","predicted")
+
+
+# Map to purity
+
+melted.predicted.cell.types$ABSOLUTE_purity <- as.numeric(unlist(plyr::mapvalues((as.character(melted.predicted.cell.types$sample)), from=(TCGA.predicted.purity$`Sample ID`), to=TCGA.predicted.purity$ABSOLUTE,warn_missing=F)))
+
+
+predicted.cell.types$weird.shorter.name <- unlist(gsub('.{1}$', '', rownames(predicted.cell.types)))
+
+melted.predicted.cell.types.sum.malignant <- melted.predicted.cell.types[melted.predicted.cell.types$type == "malignant",]
+
+
+
+# Map to IDH status
+TCGA.supp <- read.table("/resources/TCGA/TCGA_classification.csv", sep = ",", header = 1)
+melted.predicted.cell.types.sum.malignant$IDH_status <-(unlist(plyr::mapvalues(format.TCGA.patient.names.to.short(as.character(melted.predicted.cell.types.sum.malignant$sample)), from=TCGA.supp$Case, to=TCGA.supp$IDH.status, warn_missing=F)))
+
+# Filter to IDH wt and to those that have purity info
+melted.predicted.cell.types.sum.malignant = melted.predicted.cell.types.sum.malignant[(!is.na(melted.predicted.cell.types.sum.malignant$ABSOLUTE_purity)) & (melted.predicted.cell.types.sum.malignant$IDH_status == "WT"),]
+
+
+# What is the purity range - for the manuscript
+min(melted.predicted.cell.types.sum.malignant$predicted[!is.na(melted.predicted.cell.types.sum.malignant$ABSOLUTE_purity)])
+max(melted.predicted.cell.types.sum.malignant$predicted[!is.na(melted.predicted.cell.types.sum.malignant$ABSOLUTE_purity)])
+
+
+# Plot purity estimates by deconvolution vs ABSOLUTE (DNA sequencing)
+corr.value <- cor(melted.predicted.cell.types.sum.malignant$predicted,melted.predicted.cell.types.sum.malignant$ABSOLUTE_purity, method = "pearson", use="complete.obs")
+
+ggplot(melted.predicted.cell.types.sum.malignant, aes(x=predicted, y=ABSOLUTE_purity)) + geom_point(size=3)  + 
+  theme_minimal() + ylab("WES-purity") + xlab("predicted purity") + ggtitle(paste0("Purity estimate by ",method_name,"\ncorr = ",sprintf("%.2f", corr.value),"\nn = ",dim(melted.predicted.cell.types.sum.malignant)[1])) + guides(
+    colour = guide_legend(ncol = 2, override.aes = list(size=5)))  
+
+ggsave(paste0("/Figures/Figure2/TCGA_purity_GBMs.pdf"), width = 6, height = 4)
+```
+
+``` {r microenviorment as a function of sybtype}
+
+# Filter beta matrices to GBMs:
+DKFZ.GBM.beta <- DKFZ.patients[, grepl("GBM|CONTR_INFLAM|CONTR_REACT", colnames(DKFZ.patients))]
+
+TCGA.supp <- read.table("/resources/TCGA/TCGA_classification.vh240416.csv", sep = ",", header = 1)
+
+TCGA.GBM.beta <- TCGA.beta
+map.idat.to.TCGA.identifiers <- as.data.frame(read.table("/resources/TCGA/tcga_gbmlgg_689samples_pred.csv", sep = ",", header = 1))
+colnames(TCGA.GBM.beta) <-unlist(plyr::mapvalues(colnames(TCGA.GBM.beta), from=map.idat.to.TCGA.identifiers$IDAT, to=map.idat.to.TCGA.identifiers$TCGA.identifier, warn_missing=F))
+rownames(TCGA.GBM.beta) <- TCGA.GBM.beta$probe
+TCGA.GBM.beta <- TCGA.GBM.beta[, -1] # Remove the "probe" column
+colnames(TCGA.GBM.beta) <- format.TCGA.patient.names.to.short(colnames(TCGA.GBM.beta))
+TCGA.GBM.beta <- TCGA.GBM.beta[,format.TCGA.patient.names.to.short(colnames(TCGA.GBM.beta)) %in% TCGA.supp[TCGA.supp$IDH.status == "WT","Case"], drop = FALSE]
+
+# DKFZ classifier - user will need to request it from DKFZ
+load("/callibration model/mnp_v11b4.calfit.RData")
+load("/callibration model/mnp_v11b4.reflist.RData")
+load("/callibration model/mnp_v11b4.rfpred.RData")
+
+# Class prediction using  beta values
+TCGA.GBM.predictions <- as.data.frame(MNPpredict_betas(TCGA.GBM.beta, type="prob", calibrate = TRUE))
+TCGA.GBM.predictions.max = colnames(TCGA.GBM.predictions)[max.col(TCGA.GBM.predictions,ties.method="first")]
+TCGA.GBM.predictions$max_pred = TCGA.GBM.predictions.max
+TCGA.GBM.predictions.max.score = apply(TCGA.GBM.predictions[, sapply(TCGA.GBM.predictions, is.numeric)], 1, max)
+TCGA.GBM.predictions$max_score = TCGA.GBM.predictions.max.score
+
+# For DKFZ get the prediction from the name
+DKFZ.GBM.predictions <- data.frame(matrix(NA, nrow = length(rownames(t(DKFZ.GBM.beta))), ncol = 0))
+rownames(DKFZ.GBM.predictions) <- rownames(t(DKFZ.GBM.beta))
+DKFZ.GBM.predictions$max_pred <- sub("_\\d+$", "", rownames(DKFZ.GBM.predictions))
+
+# Add purity to the predictions
+DKFZ.deconvoluted<- t(as.data.frame(readRDS(file =  "/DKFZ_GBM_LGG_deconvoluted_full_profiles.rds")))
+TCGA.deconvoluted<- as.data.frame(readRDS(file = "/TCGA_GBM_deconvoluted_full_profiles.rds"))
+DKFZ.deconvoluted.purity <- rowSums(t(DKFZ.deconvoluted)[,GBM.malignant.profile.names])
+TCGA.deconvoluted.purity <- rowSums((TCGA.deconvoluted)[,GBM.malignant.profile.names])
+TCGA.GBM.predictions$predicted_purity <- as.numeric(as.character(unlist(plyr::mapvalues(sub("\\..*", "", rownames(TCGA.GBM.predictions)), from=format.TCGA.patient.names.to.short(names(TCGA.deconvoluted.purity)), to=TCGA.deconvoluted.purity,warn_missing=F))))
+DKFZ.GBM.predictions$predicted_purity <- as.numeric(as.character(unlist(plyr::mapvalues(rownames(DKFZ.GBM.predictions), from=names(DKFZ.deconvoluted.purity), to=DKFZ.deconvoluted.purity,warn_missing=F))))
+
+
+# Group non GBMs subtypes under "other tumor"
+valid_values <- c("CONTR_INFLAM", "CONTR_REACT", "undetermined", "GBM_RTK_II", "GBM_MES", "GBM_RTK_I")
+DKFZ.GBM.predictions$max_pred <- ifelse(DKFZ.GBM.predictions$max_pred == "CONTR_INFLAM", "Inflamed",
+                            ifelse(DKFZ.GBM.predictions$max_pred == "CONTR_REACT", "Reactive",
+                            ifelse(DKFZ.GBM.predictions$max_pred == "GBM_MES", "GBM, MES",
+                            ifelse(DKFZ.GBM.predictions$max_pred == "GBM_RTK_II", "GBM, RTK II",
+                            ifelse(DKFZ.GBM.predictions$max_pred == "GBM_RTK_I", "GBM, RTK I",
+                                   ifelse(DKFZ.GBM.predictions$max_pred %in% valid_values, DKFZ.GBM.predictions$max_pred, "other tumor"))))))
+
+
+TCGA.GBM.predictions$GBM.score = TCGA.GBM.predictions$`GBM, RTK I` +  TCGA.GBM.predictions$`GBM, RTK II`+  TCGA.GBM.predictions$`GBM, RTK III` +  TCGA.GBM.predictions$`GBM, MES` + TCGA.GBM.predictions$`GBM, MYCN`+ TCGA.GBM.predictions$`GBM, MID`
+
+# If score is under 0.9 then change class to "undetermined"
+TCGA.GBM.predictions$max_pred <- ifelse((TCGA.GBM.predictions$GBM.score < 0.9) & (TCGA.GBM.predictions$max_score < 0.9), "undetermined", TCGA.GBM.predictions$max_pred)
+
+# Group non GBMs subtypes under "other tumor"
+valid_values <- c("CONTR, INFLAM", "CONTR, REACT", "undetermined", "GBM, RTK II","GBM, RTK III", "GBM, MES", "GBM, RTK I","GBM, MYCN","GBM, MID")
+TCGA.GBM.predictions$max_pred <- ifelse(TCGA.GBM.predictions$max_pred == "CONTR, INFLAM", "Inflamed",
+                            ifelse(TCGA.GBM.predictions$max_pred == "CONTR, REACT", "Reactive",
+                                   ifelse(TCGA.GBM.predictions$max_pred %in% valid_values, TCGA.GBM.predictions$max_pred, "non GBM")))
+
+
+
+# Add a prefix of DKFZ or TCGA to each dataframe predictions
+DKFZ.GBM.predictions[,'max_pred'] = paste0("DKFZ ", DKFZ.GBM.predictions[,'max_pred'])
+TCGA.GBM.predictions[,'max_pred'] = paste0("TCGA ", TCGA.GBM.predictions[,'max_pred'])
+
+# How many GBM samples?
+print(length(TCGA.GBM.predictions$max_pred))
+# How many TCGA samples are non GBM?
+print(sum(TCGA.GBM.predictions$max_pred == "TCGA non GBM"))
+# How many of them have a different prediction with a score above 0.9?
+print(sum((TCGA.GBM.predictions$GBM.score < 0.9) & (TCGA.GBM.predictions$max_score >= 0.9)))
+# So the rest of them have no prediction whatso ever?
+print(sum((TCGA.GBM.predictions$GBM.score < 0.9) & (TCGA.GBM.predictions$max_score < 0.9)))
+
+# Take DKFZ and TCGA GBMs together
+all.GBMs <- rbind(DKFZ.GBM.predictions[,c("max_pred","predicted_purity")],TCGA.GBM.predictions[,c("max_pred","predicted_purity")])
+
+max_pred_levels <- c("DKFZ Inflamed", "DKFZ Reactive","DKFZ GBM, MES", "DKFZ GBM, RTK I",  "DKFZ GBM, RTK II","TCGA Inflamed", "TCGA Reactive","TCGA GBM, MES", "TCGA GBM, RTK I",  "TCGA GBM, RTK II", "TCGA GBM, RTK III", "TCGA GBM, MYCN","TCGA GBM, MID", "TCGA non GBM","TCGA undetermined")
+all.GBMs$max_pred <- factor(all.GBMs$max_pred, levels = max_pred_levels)
+plot <- ggplot(all.GBMs, aes(x = max_pred, y = predicted_purity)) +
+  geom_boxplot() +
+  labs(x = "DKFZ classifier's reported DNA methylation class", y = "predicted purity") +
+  theme_minimal() +
+  theme(axis.text.x = element_text(angle = 90, hjust = 1))  # Rotate x-axis labels by 90 degrees
+print(plot)
+ggsave(paste0("/Figures/Figure2/microenviorment_as_function_of_sybtype.pdf"), width = 6, height = 4)
+
+# P values for manuscript
+t_test_result <- t.test(DKFZ.GBM.predictions[DKFZ.GBM.predictions$max_pred == "DKFZ GBM, MES", "predicted_purity"], DKFZ.GBM.predictions[DKFZ.GBM.predictions$max_pred %in% c("DKFZ GBM, RTK I", "DKFZ GBM, RTK II"), "predicted_purity"], alternative = "less")
+cat("p-value:", format(t_test_result$p.value, scientific = TRUE), "\n")
+
+t_test_result <- t.test(TCGA.GBM.predictions[TCGA.GBM.predictions$max_pred == "TCGA GBM, MES", "predicted_purity"], TCGA.GBM.predictions[TCGA.GBM.predictions$max_pred %in% c("TCGA GBM, RTK I", "TCGA GBM, RTK II"), "predicted_purity"], alternative = "less")
+cat("p-value:", format(t_test_result$p.value, scientific = TRUE), "\n")
+
+
+t_test_result <- t.test(TCGA.GBM.predictions[TCGA.GBM.predictions$max_pred == "TCGA non GBM", "predicted_purity"], TCGA.GBM.predictions[TCGA.GBM.predictions$max_pred %in% c("TCGA GBM, RTK II","TCGA GBM, MES","TCGA GBM, RTK I","TCGA GBM, MID","TCGA GBM, MYCN","TCGA GBM, RTK III"), "predicted_purity"], alternative = "less")
+cat("p-value:", format(t_test_result$p.value, scientific = TRUE), "\n")
+
+# output deconvolution results as supp tables
+TCGA.deconvoluted.save = TCGA.deconvoluted[format.TCGA.patient.names.to.short(rownames(TCGA.deconvoluted)) %in% rownames(TCGA.GBM.predictions),]
+
+write.csv(TCGA.deconvoluted.save, file = "/TCGA_deconvolutes.csv", quote = FALSE, sep = "\t")
+
+DKFZ.deconvoluted.save = (t(DKFZ.deconvoluted)[,c("immune","neuron","glia","V4","V5","V6")])
+DKFZ.deconvoluted.save = normalize.states.to.one(DKFZ.deconvoluted.save,GBM.malignant.profile.names)
+write.csv(DKFZ.deconvoluted.save, file = "DKFZ_deconvolutes.csv", quote = FALSE, sep = "\t")
+
+# Fig S2C
+plot <- ggplot(all.GBMs[grep("^DKFZ", all.GBMs$max_pred), ], aes(x = max_pred, y = predicted_purity)) +
+  geom_boxplot() +
+  labs(x = "DKFZ classifier's reported DNA methylation class", y = "predicted purity") +
+  theme_minimal() +
+  theme(axis.text.x = element_text(angle = 90, hjust = 1))  # Rotate x-axis labels by 90 degrees
+print(plot)
+ggsave(paste0("Figures/FigureS2/DKFZ_microenviorment_as_function_of_sybtype.pdf"), width = 6, height = 4)
+
+```
+
+
+``` {r correlation of classifier predictions and deconvoluted components just TCGA}
+
+TCGA.supp <- read.table("/resources/TCGA/TCGA_classification.vh240416.csv", sep = ",", header = 1)
+
+TCGA.GBM.beta <- TCGA.beta
+map.idat.to.TCGA.identifiers <- as.data.frame(read.table("/resources/TCGA/tcga_gbmlgg_689samples_pred.csv", sep = ",", header = 1))
+colnames(TCGA.GBM.beta) <-unlist(plyr::mapvalues(colnames(TCGA.GBM.beta), from=map.idat.to.TCGA.identifiers$IDAT, to=map.idat.to.TCGA.identifiers$TCGA.identifier, warn_missing=F))
+rownames(TCGA.GBM.beta) <- TCGA.GBM.beta$probe
+TCGA.GBM.beta <- TCGA.GBM.beta[, -1] # Remove the "probe" column
+colnames(TCGA.GBM.beta) <- format.TCGA.patient.names.to.short(colnames(TCGA.GBM.beta))
+TCGA.GBM.beta <- TCGA.GBM.beta[,format.TCGA.patient.names.to.short(colnames(TCGA.GBM.beta)) %in% TCGA.supp[TCGA.supp$IDH.status == "WT","Case"], drop = FALSE]
+
+# DKFZ classifier
+load("/Users/dsilverb/Dropbox/PostDoc/GliomaDeconv/callibration model/mnp_v11b4.calfit.RData")
+load("/Users/dsilverb/Dropbox/PostDoc/GliomaDeconv/callibration model/mnp_v11b4.reflist.RData")
+load("/Users/dsilverb/Dropbox/PostDoc/GliomaDeconv/callibration model/mnp_v11b4.rfpred.RData")
+
+# Class prediction using  beta values
+TCGA.GBM.predictions <- as.data.frame(MNPpredict_betas(TCGA.GBM.beta, type="prob", calibrate = TRUE))
+
+# Add the deconvoluted values
+TCGA.deconvoluted<- as.data.frame(readRDS(file = "/TCGA_GBM_deconvoluted_full_profiles.rds"))
+TCGA.supp <- read.table("/TCGA_classification.vh240416.csv", sep = ",", header = 1)
+TCGA.GBM.deconvoluted <- TCGA.deconvoluted[format.TCGA.patient.names.to.short(rownames(TCGA.deconvoluted)) %in% TCGA.supp[TCGA.supp$IDH.status == "WT","Case"],]
+
+# merge predictions with deconvoluted values
+TCGA.GBMs.predictions.and.compositions <- (cbind(TCGA.GBM.deconvoluted, TCGA.GBM.predictions))
+
+TCGA.GBMs.predictions.and.compositions$V5plusV6 <- TCGA.GBMs.predictions.and.compositions$V5 + TCGA.GBMs.predictions.and.compositions$V6
+cor.profiles <- cor(TCGA.GBMs.predictions.and.compositions[, unlist(lapply(TCGA.GBMs.predictions.and.compositions, is.numeric))])
+cor.profiles <- cor.profiles[c("GBM, MES","GBM, RTK I","GBM, RTK II"),c("immune","neuron","glia","V4","V6","V5","V5plusV6")]
+
+pdf(file="/Figures/Figure2/corr_TCGA_classes_with_metaprofiles.pdf")
+cor.profiles <- cor(TCGA.GBMs.predictions.and.compositions[, unlist(lapply(TCGA.GBMs.predictions.and.compositions, is.numeric))])
+cor.profiles <- cor.profiles[c("GBM, MES","GBM, RTK I","GBM, RTK II"),c("immune","neuron","glia","V4","V6","V5","V5plusV6")]
+colnames(cor.profiles) <- c("Immune","Neuron","Glia","Malignant1","Malignant2","Malignant3","Malignant2 + 3")
+corrplot(cor.profiles, method="circle",tl.col = "black", col = colorRampPalette(c("goldenrod1", "white", "darkorchid1"))(100))
+dev.off()
+
+# P values
+correlation_results <- cor.test(TCGA.GBMs.predictions.and.compositions$`GBM, MES`,TCGA.GBMs.predictions.and.compositions$immune)
+cat("p-value:", format(correlation_results$p.value, scientific = TRUE), "\n")
+
+correlation_results <- cor.test(TCGA.GBMs.predictions.and.compositions$`GBM, RTK I`,TCGA.GBMs.predictions.and.compositions$V4)
+cat("p-value:", format(correlation_results$p.value, scientific = TRUE), "\n")
+
+
+correlation_results <- cor.test(TCGA.GBMs.predictions.and.compositions$`GBM, RTK II`,TCGA.GBMs.predictions.and.compositions$V5plusV6)
+cat("p-value:", format(correlation_results$p.value, scientific = TRUE), "\n")
+
+
+# TXGA classifier's predictions
+TCGA.GBM.predictions.max = colnames(TCGA.GBM.predictions)[max.col(TCGA.GBM.predictions,ties.method="first")] 
+TCGA.GBM.predictions$max_pred = TCGA.GBM.predictions.max
+
+valid_values <- c("CONTR, INFLAM", "CONTR, REACT", "undetermined", "GBM, RTK II", "GBM, MES", "GBM, RTK I")
+TCGA.GBM.predictions$max_pred <- ifelse(TCGA.GBM.predictions$max_pred == "CONTR, INFLAM", "Inflamed",
+                            ifelse(TCGA.GBM.predictions$max_pred == "CONTR, REACT", "Reactive",
+                            ifelse(TCGA.GBM.predictions$max_pred == "GBM, MES", "GBM, MES",
+                            ifelse(TCGA.GBM.predictions$max_pred == "GBM, RTK II", "GBM, RTK II",
+                            ifelse(TCGA.GBM.predictions$max_pred == "GBM, RTK I", "GBM, RTK I",
+                                   ifelse(TCGA.GBM.predictions$max_pred %in% valid_values, TCGA.GBM.predictions$max_pred, "non GBM"))))))
+
+
+TCGA.GBM.predictions$GBM.score = TCGA.GBM.predictions$`GBM, RTK I` +  TCGA.GBM.predictions$`GBM, RTK II`+  TCGA.GBM.predictions$`GBM, RTK III` +  TCGA.GBM.predictions$`GBM, MES` + TCGA.GBM.predictions$`GBM, MYCN`+ TCGA.GBM.predictions$`GBM, MID`
+
+# If score is under 0.9 then change class to "undetermined"
+TCGA.GBM.predictions$max_pred <- ifelse(TCGA.GBM.predictions$GBM.score < 0.9, "non GBM", TCGA.GBM.predictions$max_pred)
+
+TCGA.GBMs.predictions.and.compositions2 <- (cbind(TCGA.GBM.deconvoluted, TCGA.GBM.predictions))
+
+# To Do: cast such that x is max pred and y is immune, glia and neuron
+TCGA.GBMs.predictions.and.compositions2.long <- melt(TCGA.GBMs.predictions.and.compositions2[,c("max_pred","immune","glia","neuron")], id.vars = "max_pred")
+TCGA.GBMs.predictions.and.compositions2.long$max_pred <- factor(TCGA.GBMs.predictions.and.compositions2.long$max_pred, levels = c("GBM, MES","GBM, RTK I","GBM, RTK II","non GBM"))
+
+plot <- ggplot(TCGA.GBMs.predictions.and.compositions2.long, aes(x = max_pred, y = value, fill = variable)) +
+  geom_boxplot() +
+  facet_wrap(~variable, scales = "free_y") +
+  labs(x = "DKFZ classifier's reported DNA methylation class", y = "Component size") +
+  theme_minimal() + 
+  theme(axis.text.x = element_text(angle = 90, hjust = 1))
+
+
+ggsave(paste0("Figures/Figure2/microenviorment_as_function_of_sybtype_broken_to_components.pdf"), width = 6, height = 4)
+print(plot)
+
+
+
+```
+
+``` {r in silico purification using InfiniumPurify}
+.myasin <- function(x) asin(2*x-1)
+
+LearnPurifyCoef <- function(tumor.data,normal.data,purity)
+{
+    
+  if(missing(tumor.data) | missing(normal.data) | missing(purity)){
+    stop("'tumor.data', 'normal.data' and 'purity' are required.")
+  }
+  
+  probes = intersect(rownames(tumor.data),rownames(normal.data))
+  tumor.sample = intersect(colnames(tumor.data),names(purity))
+  normal.sample = colnames(normal.data)
+  purity = purity[tumor.sample]
+  
+  if(length(normal.sample) < 15 | length(tumor.sample) < 15){
+    stop("tumor and normal samples should be more than 15!")
+  }
+  
+  .get_probe_coef <- function(input){
+    x=as.numeric(input[tumor.sample])
+    y=as.numeric(input[normal.sample])
+    type = c(rep("Tumor",length(x)), rep( "Normal", length(y)))
+    data = data.frame(beta=c(x,y), type=type)
+
+    ## fit a regression on arcsin transformed values
+    Y = .myasin(data$beta)
+    X = c(1-purity, rep(0,length(y)))
+    
+    fit=lm(Y~X)
+    return (fit)
+  }
+  
+  ## Fit a model for each probe
+  all.data = cbind(tumor.data[probes,tumor.sample],normal.data[probes,])
+  probes.rmna = probes[rowSums(is.na(all.data)) == 0]
+
+  all.probes.fit = apply(all.data[probes.rmna,],1,.get_probe_coef)
+  return (all.probes.fit)
+}
+
+
+ApplyPurifyCoef <- function(tumor.data, purity, lst.fit)
+{
+  
+   
+  if(missing(tumor.data) |  missing(purity)){
+    stop("'tumor.data' and 'purity' are required.")
+  }
+    
+  
+ .apply_corrBeta <- function(new.input, fit) {
+    ## fit a regression on arcsin transformed values
+    Y <- .myasin(new.input)
+    X <- 1 - purity
+    
+    # Predicting the response variable and coefficients for new data
+    predictions <- predict(fit, newdata = as.data.frame(X))
+    coefficients <- coef(fit)
+    
+    # Calculating the residuals
+    residuals <- Y - predictions
+  
+    tmp <- residuals + coefficients[1]
+    ## get predicted beta values
+    beta.pred <- (sin(tmp) + 1) / 2
+    beta.pred
+  }
+  
+  # Correct the betas for each probe
+  all.data.corr <- matrix(nrow = nrow(tumor.data), ncol = ncol(tumor.data))
+  for (i in 1:nrow(tumor.data)) {
+    
+    # Get the current rows from tumor.data and lst.fit
+    curr.probe <- tumor.data[i, ]
+    curr.fit <- lst.fit[[i]]
+    
+    # Call .apply_corrBeta with the current rows
+    result <- .apply_corrBeta(curr.probe, curr.fit)
+    
+    # Store the result in the list
+    all.data.corr[i,] <- result
+  }
+  
+  # Return the corrected beta values, after in-silico purification
+  rownames(all.data.corr) = rownames(tumor.data)
+  colnames(all.data.corr) = colnames(tumor.data)
+  
+  return (all.data.corr)
+
+}
+
+InfiniumPurify <- function(tumor.data,normal.data,purity)
+{
+  ### get purified tumor methylome from tumor.data, normal.data and purity. 
+  
+  if(missing(tumor.data) | missing(normal.data) | missing(purity)){
+    stop("'tumor.data', 'normal.data' and 'purity' are required.")
+  }
+  
+  probes = intersect(rownames(tumor.data),rownames(normal.data))
+  tumor.sample = intersect(colnames(tumor.data),names(purity))
+  normal.sample = colnames(normal.data)
+  purity = purity[tumor.sample]
+  
+  if(length(normal.sample) < 15 | length(tumor.sample) < 15){
+    stop("tumor and normal samples should be more than 15!")
+  }
+  
+  .get_corrBeta <- function(input){
+    x=as.numeric(input[tumor.sample])
+    y=as.numeric(input[normal.sample])
+    type = c(rep("Tumor",length(x)), rep( "Normal", length(y)))
+    data = data.frame(beta=c(x,y), type=type)
+
+    ## fit a regression on arcsin transformed values
+    Y = .myasin(data$beta)
+    X = c(1-purity, rep(0,length(y)))
+    
+    fit=lm(Y~X)
+    tmp = resid(fit)+coef(fit)[1]
+    ## get predicted beta values
+    beta.pred = (sin(tmp)+1)/2
+    beta.pred
+  }
+  
+  ## correct tumor methylomes for each probe
+  all.data = cbind(tumor.data[probes,tumor.sample],normal.data[probes,])
+  probes.rmna = probes[rowSums(is.na(all.data)) == 0]
+
+  all.data.corr = t(apply(all.data[probes.rmna,],1,.get_corrBeta))
+  tumor.data.corr = all.data.corr[,1:length(tumor.sample)]
+  colnames(tumor.data.corr) = tumor.sample
+  
+  return (tumor.data.corr)
+}
+
+
+
+
+InfiniumPurify.w.multiple.non.malignant.profiles <- function(tumor.data,normal.data,non.malignant.estimates)
+{
+  ### get purified tumor methylome from tumor.data, normal.data and purity. 
+  
+  if(missing(tumor.data) | missing(normal.data) | missing(non.malignant.estimates)){
+    stop("'tumor.data', 'normal.data' and 'purity' are required.")
+  }
+  
+  probes = intersect(rownames(tumor.data),rownames(normal.data))
+  tumor.sample = intersect(colnames(tumor.data),colnames(non.malignant.estimates))
+  normal.sample = intersect(colnames(normal.data),colnames(non.malignant.estimates))
+  non.malignant.estimates = non.malignant.estimates[,c(tumor.sample,normal.sample)]
+  
+  .get_corrBeta <- function(input){
+    x=as.numeric(input[tumor.sample])
+    y=as.numeric(input[normal.sample])
+    type = c(rep("Tumor",length(x)), rep( "Normal", length(y)))
+    data = data.frame(beta=c(x,y), type=type)
+
+    ## fit a regression on arcsin transformed values
+    Y = .myasin(data$beta)
+    A = unlist(non.malignant.estimates["immune",])
+    B = unlist(non.malignant.estimates["neuron",])
+    C = unlist(non.malignant.estimates["glia",])
+    
+    fit=lm(Y~A+B+C)
+    tmp = resid(fit)+coef(fit)[1]
+    ## get predicted beta values
+    beta.pred = (sin(tmp)+1)/2
+    beta.pred
+  }
+  
+  ## correct tumor methylomes for each probe
+  all.data = cbind(tumor.data[probes,tumor.sample],normal.data[probes,normal.sample])
+  probes.rmna = probes[rowSums(is.na(all.data)) == 0]
+
+  all.data.corr = t(apply(all.data[probes.rmna,],1,.get_corrBeta))
+  tumor.data.corr = all.data.corr[,1:length(tumor.sample)]
+  colnames(tumor.data.corr) = tumor.sample
+  
+  return (tumor.data.corr)
+}
+
+### get purified tumor methylome from tumor.data, normal.data and purity. 
+fit_InfiniumPurify_w_multiple_non_malignant_profiles <- function(tumor.data,normal.data,non.malignant.estimates)
+{
+  
+  if(missing(tumor.data) | missing(normal.data) | missing(non.malignant.estimates)){
+    stop("'tumor.data', 'normal.data' and 'purity' are required.")
+  }
+  
+  # Reformat the input
+  probes = intersect(rownames(tumor.data),rownames(normal.data))
+  tumor.samples = intersect(colnames(tumor.data),colnames(non.malignant.estimates))
+  normal.samples = intersect(colnames(normal.data),colnames(non.malignant.estimates))
+  non.malignant.estimates = non.malignant.estimates[,c(tumor.samples,normal.samples)]
+
+  # Prepare the three non malignant compositions, used for each probe
+  A = unlist(non.malignant.estimates["immune",])
+  B = unlist(non.malignant.estimates["neuron",])
+  C = unlist(non.malignant.estimates["glia",])
+
+  # Fit a model for each probe
+  .get_probe_fit <- function(input){
+    
+    # Prepare the betas for the current probe and all of the samples
+    x=as.numeric(input[tumor.samples])
+    y=as.numeric(input[normal.samples])
+    type = c(rep("Tumor",length(x)), rep( "Normal", length(y)))
+    data = data.frame(beta=c(x,y), type=type)
+
+    ## fit a regression on arcsin transformed values
+    Y = .myasin(data$beta)
+    fit=lm(Y~A+B+C)
+    return(fit)
+  }
+  
+  ## Fit a model for each probe
+  all.data = cbind(tumor.data[probes,tumor.samples],normal.data[probes,])
+  probes.rmna = probes[rowSums(is.na(all.data)) == 0]
+
+  all.probes.fit = apply(all.data[probes.rmna,],1,.get_probe_fit)
+  return (all.probes.fit)
+}
+  
+apply_InfiniumPurify_w_multiple_non_malignant_profiles <- function(tumor.data,non.malignant.estimates, lst.fit)
+{
+  ### get purified tumor methylome from tumor.data, normal.data and purity. 
+  
+  if(missing(tumor.data) | missing(non.malignant.estimates)){
+    stop("'tumor.data' and 'non.malignant.estimates' are required.")
+  }
+  
+  newdata <- as.data.frame(t(non.malignant.estimates)[,c("immune","neuron","glia")])
+  colnames(newdata) <- c("A","B","C")
+                         
+  .apply_corrBeta <- function(beta,fit){
+
+    # convert teh betas
+    Y = .myasin(beta)
+    
+    # Predicting the response variable and coefficients for new data
+    predictions <- predict(fit, newdata = newdata)
+    coefficients <- coef(fit)
+    
+    # Calculating the residuals
+    residuals <- Y - predictions
+  
+    tmp <- residuals + coefficients[1]
+    ## get predicted beta values
+    beta.pred <- (sin(tmp) + 1) / 2
+    beta.pred
+
+  }
+  
+   # Correct the betas for each probe
+  all.data.corr <- matrix(nrow = nrow(tumor.data), ncol = ncol(tumor.data))
+  for (i in 1:nrow(tumor.data)) {
+
+    # Get the current rows from tumor.data and lst.fit
+    curr.probe <- tumor.data[i, ]
+    curr.fit <- lst.fit[[i]]
+    
+    # Call .apply_corrBeta with the current rows
+    result <- .apply_corrBeta(curr.probe, curr.fit)
+    
+    # Store the result in the list
+    all.data.corr[i,] <- as.matrix(result)
+  }
+  
+  # Return the corrected beta values, after in-silico purification
+  rownames(all.data.corr) = rownames(tumor.data)
+  colnames(all.data.corr) = colnames(tumor.data)
+  return (all.data.corr)
+}
+
+
+
+# Format the tumors and controls data matrixes
+DKFZ.tumors <- DKFZ.patients[, grepl("GBM", colnames(DKFZ.patients))]
+DKFZ.tumors.compositions <- t(DKFZ.deconvoluted)[,colnames(DKFZ.tumors)]
+DKFZ.purity.estimate <- 1-colSums(DKFZ.tumors.compositions[non.malignant.profile.names,])
+rownames(DKFZ.tumors.compositions) <- c(non.malignant.profile.names,GBM.malignant.profile.names)
+
+DKFZ.controls.compositions <- t(DKFZ.deconvoluted)[,colnames(DKFZ.controls)]
+rownames(DKFZ.controls.compositions) <- c(non.malignant.profile.names,GBM.malignant.profile.names)
+DKFZ.controls.purity.estimate <- 1-colSums(DKFZ.controls.compositions[non.malignant.profile.names,])
+
+########################################################################################################################################################
+# 
+# # First version: use the purity estimate from our method, and use InfiniumPurify as is to purify the samples:
+# DKFZ.fit.approach1 <- LearnPurifyCoef(DKFZ.tumors,DKFZ.controls, DKFZ.purity.estimate)
+# 
+# # Test that the new approach works the same as the old InfiniumPurify
+# #DKF.fit.approach1 <- LearnPurifyCoef(DKFZ.tumors[1:15,1:15],DKFZ.controls[1:15,1:15], DKFZ.purity.estimate[1:15])
+# #DKF.corrected.approach1 <- ApplyPurifyCoef(DKFZ.tumors[1:15,1:15], DKFZ.purity.estimate[1:15], DKF.fit.approach1)
+# #tumors.data.corr_approach1 <- InfiniumPurify(DKFZ.tumors[1:15,1:15],DKFZ.controls[1:15,1:15], DKFZ.purity.estimate[1:15])
+# 
+# 
+# # Use regression to regress out the microenviorement influence of each new sample
+# TCGA.corrected.approach1 <- ApplyPurifyCoef(???, DKFZ.purity.estimate, DKFZ.fit.approach1)
+
+########################################################################################################################################################
+# 
+# # Second version: use the purity estimate from our method for each different non malignant component, and write an extended version of InfiniumPurify that takes into account 3 purity estimates
+# 
+DKFZ.non.malignant.compositions <- cbind(DKFZ.tumors.compositions[non.malignant.profile.names,], DKFZ.controls.compositions[non.malignant.profile.names,])
+
+
+# Start by filtering to the 10k beta that is used in the classification. Otherwise it's wayyy too heavy
+load("mnp_v11b4.calfit.RData")
+load("mnp_v11b4.reflist.RData")
+load("mnp_v11b4.rfpred.RData")
+
+keep.cpgs <- rownames(rf.pred$importance)
+DKFZ.tumors <- DKFZ.tumors[keep.cpgs,]
+DKFZ.controls <- DKFZ.controls[keep.cpgs,]
+
+# 
+DKFZ.fit.approach2 <- fit_InfiniumPurify_w_multiple_non_malignant_profiles(DKFZ.tumors,DKFZ.controls, DKFZ.non.malignant.compositions)
+DKFZ.corrected.approach2 <- apply_InfiniumPurify_w_multiple_non_malignant_profiles(DKFZ.tumors, DKFZ.tumors.compositions, DKFZ.fit.approach2)
+tumors.data.corr_approach2 <- InfiniumPurify.w.multiple.non.malignant.profiles(DKFZ.tumors,DKFZ.controls, DKFZ.non.malignant.compositions)
+
+saveRDS(DKFZ.fit.approach2, file = "/DKFZ_newdeconv_RPC_fit_approach2_profilesfull_trainGBMs.rds")
+
+
+
+```
+
+
+``` {r Deconvolute all glioma TCGA (both GBM and LGG)}
+
+# Load profiles
+meta.profiles.full <- read.table("results/profiles_after_feature_selection_with_sc", sep = "\t")
+colnames(meta.profiles.full) <-  c("V1","V2","V3","V4","V5","V6","probe")
+
+meta.profiles.full <- as.data.frame(meta.profiles.full)
+profile.names <- c("V1","V2","V3","V4","V5","V6")
+
+
+# Read betas
+TCGA.beta<-as.data.frame(readRDS("GBM_and_LGG/tcga_689samples.05312023.beta.rds"))
+TCGA.beta <- as.data.frame(TCGA.beta)
+TCGA.beta <- tibble::rownames_to_column(TCGA.beta, "probe")
+
+# Merge profile, samples and annotation
+TCGA.bulk <- as.data.table(merge(meta.profiles.full, TCGA.beta, by.x ="probe", by.y = "probe", all = FALSE))
+
+# remove genotyping probes, if they are in the data
+TCGA.bulk <- TCGA.bulk[grepl("^cg", TCGA.bulk$probe), ]  
+
+# Translate idat files to patients
+map.idat.to.TCGA.identifiers <- read.table("TCGA/tcga_gbmlgg_689samples_pred.csv", sep = ",", header = 1)
+colnames(TCGA.bulk) <-unlist(plyr::mapvalues(colnames(TCGA.bulk), from=map.idat.to.TCGA.identifiers$IDAT, to=map.idat.to.TCGA.identifiers$TCGA.identifier, warn_missing=F))
+
+# Get the inputs fro the convolution: the meta profiles and the matching betas
+patient.names <- colnames(TCGA.bulk)[(length(profile.names)+2):length(colnames(TCGA.bulk))]
+profiles.n.patients.names <- c(patient.names,profile.names)
+TCGA.bulk.no.na <- TCGA.bulk[complete.cases(TCGA.bulk[, ..profiles.n.patients.names]), ]
+cell.type.encoding.no.na <- TCGA.bulk.no.na[, ..profile.names]
+TCGA.patients <- TCGA.bulk.no.na[, ..patient.names]
+
+# Deconvolute
+#library(EpiDISH)
+
+# Fic profiles format for deconvolution
+rownames(meta.profiles.full) <- meta.profiles.full$probe
+meta.profiles.full <- meta.profiles.full[,c("V1","V2","V3","V4","V5","V6")]
+
+# Load samples
+TCGA.patients <- as.data.frame(TCGA.patients)
+rownames(TCGA.patients) <- TCGA.bulk.no.na$probe
+keep <- colnames(TCGA.patients)[1:(length(colnames(TCGA.patients)))]
+TCGA.patients <- TCGA.patients[,keep]
+ 
+# Deconvlute
+nmf.cell.state.k6.full <- loop_hw(as.matrix(TCGA.patients[rownames(meta.profiles.full),]), k = 6, w.init = as.matrix(meta.profiles.full),  w.to.preserve = c(1,2,3,4,5,6), verbose = TRUE)
+
+# Extract deconvolution results
+TCGA.GBM.deconvoluted <- t(nmf.cell.state.k6.full$h)
+colnames(TCGA.GBM.deconvoluted) <- c(GBM.malignant.profile.names,non.malignant.profile.names)
+TCGA.GBM.purity.estimate <- rowSums(TCGA.GBM.deconvoluted[,GBM.malignant.profile.names])
+
+
+saveRDS(TCGA.GBM.deconvoluted, file = "TCGA_GBM_deconvoluted_NMF_w_sc_profiles.rds")
+
+
+# Save the beta
+TCGA.beta<-as.data.frame(readRDS("/tcga_689samples.05312023.beta.rds"))
+keep.cpgs <- rownames(rf.pred$importance)
+TCGA.bulk.filtered <- TCGA.beta[keep.cpgs,]
+map.idat.to.TCGA.identifiers <- read.table("/tcga_gbmlgg_689samples_pred.csv", sep = ",", header = 1)
+colnames(TCGA.bulk.filtered) <-unlist(plyr::mapvalues(colnames(TCGA.bulk.filtered), from=map.idat.to.TCGA.identifiers$IDAT, to=map.idat.to.TCGA.identifiers$TCGA.identifier, warn_missing=F))
+
+saveRDS(TCGA.bulk.filtered, file = "TCGA_bulk_filtered_NMF_w_sc_profiles.rds")
+
+```
+
+``` {r in silico purify TCGA}
+TCGA.bulk.filtered<-readRDS(file = "/TCGA_bulk_filtered.rds")
+TCGA.GBM.deconvoluted<- as.data.frame(readRDS(file = "/TCGA_GBM_deconvoluted_full_profiles.rds"))
+purity.estimate <- rowSums(TCGA.GBM.deconvoluted[,GBM.malignant.profile.names])
+
+
+DKFZ.fit.approach3<-readRDS(file = "DKFZ_newdeconv_RPC_fit_approach3_profilesfull_trainGBMs.rds")
+TCGA.corrected.approac3 <- apply_InfiniumPurify_w_multiple_non_malignant_profiles(TCGA.bulk.filtered, t(TCGA.GBM.deconvoluted), DKFZ.fit.approach3)
+```
+
+``` {r compare deconvolutions}
+
+GBM_RPC <- as.data.frame(readRDS(file = "TCGA_GBM_deconvoluted_RPC.rds"))
+GBM_NMF <- as.data.frame(readRDS(file = "/TCGA_GBM_deconvoluted_NMF.rds"))
+
+TCGA.supp <- read.table("/resources/TCGA/TCGA_classification.vh240416.csv", sep = ",", header = 1)
+
+# DNA WES purity
+GBM_RPC$DNA_purity <-as.numeric(unlist(plyr::mapvalues(format.TCGA.patient.names.to.short(rownames(GBM_RPC)), from=TCGA.supp$Case, to=TCGA.supp$ABSOLUTE.purity, warn_missing=F)))
+TCGA.GBM.deconvoluted$DNA_purity <-as.numeric(unlist(plyr::mapvalues(format.TCGA.patient.names.to.short(rownames(TCGA.GBM.deconvoluted)), from=TCGA.supp$Case, to=TCGA.supp$ABSOLUTE.purity, warn_missing=F)))
+GBM_NMF$DNA_purity <-as.numeric(unlist(plyr::mapvalues(format.TCGA.patient.names.to.short(rownames(GBM_NMF)), from=TCGA.supp$Case, to=TCGA.supp$ABSOLUTE.purity, warn_missing=F)))
+
+GBM_RPC$IDH_status <-(unlist(plyr::mapvalues(format.TCGA.patient.names.to.short(rownames(GBM_RPC)), from=TCGA.supp$Case, to=TCGA.supp$IDH.status, warn_missing=F)))
+TCGA.GBM.deconvoluted$IDH_status <-(unlist(plyr::mapvalues(format.TCGA.patient.names.to.short(rownames(TCGA.GBM.deconvoluted)), from=TCGA.supp$Case, to=TCGA.supp$IDH.status, warn_missing=F)))
+GBM_NMF$IDH_status <-(unlist(plyr::mapvalues(format.TCGA.patient.names.to.short(rownames(GBM_NMF)), from=TCGA.supp$Case, to=TCGA.supp$IDH.status, warn_missing=F)))
+
+# predicted purity
+GBM_RPC$predicted_purity <- rowSums(GBM_RPC[,non.malignant.profile.names])
+GBM_NMF$predicted_purity <- rowSums(GBM_NMF[,non.malignant.profile.names])
+TCGA.GBM.deconvoluted$predicted_purity <- rowSums(TCGA.GBM.deconvoluted[,non.malignant.profile.names])
+
+corr.value <- cor(GBM_RPC[GBM_RPC$IDH_status == "WT",]$predicted_purity,GBM_RPC[GBM_RPC$IDH_status == "WT",]$DNA_purity, method = "pearson", use="complete.obs")
+ggplot(GBM_RPC[GBM_RPC$IDH_status == "WT",], aes(x=predicted_purity, y=DNA_purity)) + geom_point()  + 
+  theme_minimal() + ylab("WES-purity") + xlab("predicted purity") + ggtitle(paste0("Purity estimate by RPC\ncorr = ",sprintf("%.2f", corr.value)))
+
+corr.value <- cor(GBM_NMF[GBM_NMF$IDH_status == "WT",]$predicted_purity,GBM_NMF[GBM_NMF$IDH_status == "WT",]$DNA_purity, method = "pearson", use="complete.obs")
+ggplot(GBM_NMF[GBM_NMF$IDH_status == "WT",], aes(x=predicted_purity, y=DNA_purity)) + geom_point()  + 
+  theme_minimal() + ylab("WES-purity") + xlab("predicted purity") + ggtitle(paste0("Purity estimate by NMF\ncorr = ",sprintf("%.2f", corr.value)))
+
+corr.value <- cor(TCGA.GBM.deconvoluted[TCGA.GBM.deconvoluted$IDH_status == "WT",]$predicted_purity,TCGA.GBM.deconvoluted[TCGA.GBM.deconvoluted$IDH_status == "WT",]$DNA_purity, method = "pearson", use="complete.obs")
+ggplot(TCGA.GBM.deconvoluted[TCGA.GBM.deconvoluted$IDH_status == "WT",], aes(x=predicted_purity, y=DNA_purity)) + geom_point()  + 
+  theme_minimal() + ylab("WES-purity") + xlab("predicted purity") + ggtitle(paste0("Purity estimate by NMF\ncorr = ",sprintf("%.2f", corr.value)))
+
+
+```
+
+
+
+``` {r classification scores through the callibration model}
+format.TCGA.patient.names.to.short <- function(TCGA.patient.names){
+  # Adjust TCGA tumor name to map to meta data
+  TCGA.project <- unlist(lapply(strsplit(TCGA.patient.names, "-"), function(x) x[1]))
+  TCGA.TSS <- unlist(lapply(strsplit(TCGA.patient.names, "-"), function(x) x[2]))
+  TCGA.participant <- unlist(lapply(strsplit(TCGA.patient.names, "-"), function(x) x[3]))
+  TCGA.sample <- unlist(lapply(strsplit(TCGA.patient.names, "-"), function(x) x[4]))
+  TCGA.patient.names.short <- paste0(TCGA.project,"-",TCGA.TSS,"-",TCGA.participant)
+  return(TCGA.patient.names.short)
+}
+
+TCGA.supp <- read.table("/resources/TCGA/TCGA_classification.vh240416.csv", sep = ",", header = 1)
+
+
+# Class prediction using original beta values
+old_predictions <- as.data.frame(MNPpredict_betas(TCGA.bulk.filtered, type="prob"))
+old_predictions_max = colnames(old_predictions)[max.col(old_predictions,ties.method="first")]
+old_predictions$max = old_predictions_max
+
+# Class prediction using corrected beta values, regressing 
+new_predictions <- as.data.frame(MNPpredict_betas(TCGA.corrected.approac3, type="prob"))
+new_predictionss_max = colnames(new_predictions)[max.col(new_predictions,ties.method="first")]
+old_predictions <- tibble::rownames_to_column(old_predictions, "TCGA.identifier")
+new_predictions <- tibble::rownames_to_column(new_predictions, "TCGA.identifier")
+new_predictions$max_after_purify = new_predictionss_max
+
+all_preds2 = merge(old_predictions, new_predictions, by.x='TCGA.identifier', by.y='TCGA.identifier')
+
+# Translate idat files to patients
+all_preds2$Histology <-unlist(plyr::mapvalues(format.TCGA.patient.names.to.short(all_preds2$TCGA.identifier), from=TCGA.supp$Case, to=TCGA.supp$Histology, warn_missing=F))
+all_preds2$IDH_status <-unlist(plyr::mapvalues(format.TCGA.patient.names.to.short(all_preds2$TCGA.identifier), from=TCGA.supp$Case, to=TCGA.supp$IDH.status, warn_missing=F))
+all_preds2$Supervised_DNA_Methylation_Cluster <-unlist(plyr::mapvalues(format.TCGA.patient.names.to.short(all_preds2$TCGA.identifier), from=TCGA.supp$Case, to=TCGA.supp$Supervised.DNA.Methylation.Cluster, warn_missing=F))
+all_preds2$Survival_months <-as.numeric(unlist(plyr::mapvalues(format.TCGA.patient.names.to.short(all_preds2$TCGA.identifier), from=TCGA.supp$Case, to=TCGA.supp$Survival..months., warn_missing=F)))
+all_preds2$Chr.7.gain.Chr.10.loss <-unlist(plyr::mapvalues(format.TCGA.patient.names.to.short(all_preds2$TCGA.identifier), from=TCGA.supp$Case, to=TCGA.supp$Chr.7.gain.Chr.10.loss, warn_missing=F))
+
+TCGA.GBM.deconvoluted$purity <- (as.numeric(rowSums(TCGA.GBM.deconvoluted[,c(GBM.malignant.profile.names)])))
+all_preds2$predicted_purity <-unlist(plyr::mapvalues((all_preds2$TCGA.identifier), from=rownames(TCGA.GBM.deconvoluted), to=TCGA.GBM.deconvoluted$purity, warn_missing=F))
+
+# Sum score for GBM classification
+all_preds2$GBM.x = all_preds2$`GBM, RTK I.x` +  all_preds2$`GBM, RTK II.x`+  all_preds2$`GBM, RTK III.x` +  all_preds2$`GBM, MES.x` + all_preds2$`GBM, MYCN.x`+ all_preds2$`GBM, MID.x`
+all_preds2$GBM.y = all_preds2$`GBM, RTK I.y` +  all_preds2$`GBM, RTK II.y` +  all_preds2$`GBM, RTK III.y` +  all_preds2$`GBM, MES.y` + all_preds2$`GBM, MYCN.y`+ all_preds2$`GBM, MID.y`
+
+all_preds2$IDH.x = all_preds2$`A IDH.x` +  all_preds2$`A IDH, HG.x`+  all_preds2$`O IDH.x` 
+all_preds2$IDH.y = all_preds2$`A IDH.y` +  all_preds2$`A IDH, HG.y`+  all_preds2$`O IDH.y`  
+
+all_preds2[(all_preds2$Class == "IDHmut") & (all_preds2$GBM.y > 0.7),]
+
+pdf("/figures/Fig2/Supervised_DNA_Methylation_Cluster.pdf", width = 8, height = 6)
+boxplot(GBM.y ~ Supervised_DNA_Methylation_Cluster, data =all_preds2[all_preds2$Supervised_DNA_Methylation_Cluster %in% c("Codel","G-CIMP-low","PA-like","Classic-like","Mesenchymal-like","G-CIMP-high","LGm6-GBM"),], 
+        main = "Classifier assigned GBM score AFTER purification",
+        xlab = "", ylab = "GBM score", 
+        las = 2, cex.axis = 0.5)
+dev.off()
+
+write.table(all_preds2, "/results/in_silico_purified/TCGA_reclassify/predictions.csv",  quote = FALSE, sep = "\t")
+
+boxplot(GBM.x ~ IDH_status, data =all_preds2[(all_preds2$IDH_status %in% c("WT","Mutant")),], 
+        main = "Classifier assigned GBM score BEFORE purification",
+        xlab = "Class", ylab = "GBM score")
+boxplot(GBM.y ~ IDH_status, data =all_preds2[(all_preds2$IDH_status %in% c("WT","Mutant")),], 
+        main = "Classifier assigned GBM score AFTER purification",
+        xlab = "Class", ylab = "GBM score")
+
+
+boxplot(GBM.y ~ IDH_status, data =all_preds2[(all_preds2$IDH_status %in% c("WT","Mutant")) & (all_preds2$predicted_purity > 0.2),], 
+        main = "Classifier assigned GBM score AFTER purification",
+        xlab = "Class", ylab = "GBM score")
+
+
+all_preds2_medium_purity = all_preds2[(all_preds2$IDH_status %in% c("WT","Mutant")) & (all_preds2$predicted_purity > 0.2),]
+
+all_preds2_medium_purity$predicted_purity =as.numeric(all_preds2_medium_purity$predicted_purity)*100
+ggplot(all_preds2_medium_purity, aes(x = GBM.x, y = GBM.y, size = predicted_purity)) +
+  geom_point() +
+  theme_minimal() +
+  xlab("Original") +
+  ylab("In-silico purified")
+
+
+write.table(all_preds2_medium_purity, "/results/in_silico_purified/TCGA_reclassify/all_preds2_medium_purity.csv",  quote = FALSE,  sep = "\t", row.names = FALSE)
+
+
+ggplot(all_preds2_medium_purity[all_preds2_medium_purity$IDH_status =="WT",], aes(x = GBM.x, y = GBM.y, colour = max_after_purify)) +
+  geom_point() +
+  theme_minimal() +
+  xlab("Original") +
+  ylab("In-silico purified")
+
+
+ggplot(all_preds2_medium_purity[all_preds2_medium_purity$IDH_status =="WT",], aes(x = GBM.x, y = GBM.y, colour = Survival_months))+
+  geom_point() +
+  theme_minimal() +
+  xlab("Original") +
+  ylab("In-silico purified")
+
+
+ggplot(all_preds2[(all_preds2$IDH_status %in% c("WT","Mutant")) & (all_preds2$predicted_purity > 0.2),], aes(x = GBM.x, y = GBM.y, colour = max_after_purify)) +
+  geom_point() +
+  theme_minimal() +
+  xlab("Original") +
+  ylab("In-silico purified")
+
+library(ggplot2)
+
+
+
+# Create the scatter plot with jitter
+ggplot(all_preds2[(all_preds2$IDH_status %in% c("WT", "Mutant")) & (all_preds2$predicted_purity > 0.2),],
+       aes(x = GBM.x, y = GBM.y, colour = max_after_purify)) +
+  geom_point(position = position_jitter(width = 0.05, height = 0.05), size = 2) +
+  geom_hline(yintercept = 0.9, linetype = "dashed", color = "red") +
+  geom_vline(xintercept = 0.9, linetype = "dashed", color = "red") +
+  theme_minimal() +
+  xlab("Original") +
+  ylab("In-silico purified")
+
+library(ggplot2)
+
+
+# Create the scatter plot for the classificartion scores
+filtered_data <- all_preds2[(all_preds2$IDH_status %in% c("WT", "Mutant")) & (all_preds2$predicted_purity > 0.2),]
+filtered_data <- filtered_data[order(filtered_data$IDH_status, decreasing = FALSE),]
+idh_colors <- c("WT" = "black", "Mutant" = "grey")  # You can replace these with the colors you want
+plot <- ggplot(filtered_data,
+               aes(x = GBM.x, y = GBM.y, colour = IDH_status)) +
+  geom_point(position = position_jitter(width = 0.01, height = 0.01), size = 2) +
+  geom_hline(yintercept = 0.9, linetype = "dashed", color = "red") +
+  geom_vline(xintercept = 0.9, linetype = "dashed", color = "red") +
+  scale_colour_manual(values = idh_colors) +
+  theme_minimal() +
+  xlab("Original") +
+  ylab("In-silico purified") +
+  theme(text = element_text(size = 16))  # Adjust font size as needed
+
+# For percentages: Filter data for IDH_status == "WT"
+filtered_data <- all_preds2[(all_preds2$IDH_status %in% c("WT", "Mutant")) & (all_preds2$IDH_status == "WT") & (all_preds2$predicted_purity > 0.2),]
+filtered_data <- filtered_data[order(filtered_data$IDH_status, decreasing = TRUE),]
+
+# Calculate counts and percentages for each quadrant
+quadrant_counts <- with(filtered_data, table(GBM.x > 0.9, GBM.y > 0.9))
+total_points <- sum(quadrant_counts)
+quadrant_percentages <- quadrant_counts / total_points * 100
+
+plot <- plot + theme(plot.margin = unit(c(0.1, 0.1, 0.1, 0.1), "cm")) # Adjust the margin values to fit the text
+ggsave("/Figures/Figure2/in_silico_purification_no_text_above20samples.pdf", plot, width = 8, height = 6, dpi = 300)
+
+# Save table
+a= all_preds2[(all_preds2$IDH_status %in% c("WT", "Mutant")) & (all_preds2$IDH_status == "WT") & (all_preds2$predicted_purity > 0.2),]
+TCGA.GBM.deconvoluted$TCGA.identifier <- rownames(TCGA.GBM.deconvoluted)
+b = merge(TCGA.GBM.deconvoluted,a, by = "TCGA.identifier", all.x = TRUE)
+write.csv(b,"/Deconvoluted datasets/TCGA_purityabove20P_deconvoluted_and_predictions.csv", quote = FALSE)
+a= all_preds2[(all_preds2$IDH_status %in% c("WT", "Mutant")) & (all_preds2$IDH_status == "WT"),]
+TCGA.GBM.deconvoluted$TCGA.identifier <- rownames(TCGA.GBM.deconvoluted)
+b = merge(TCGA.GBM.deconvoluted,a, by = "TCGA.identifier", all.x = TRUE)
+write.csv(b,"Deconvoluted datasets/TCGA_deconvoluted_and_predictions.csv", quote = FALSE)
+
+
+# Add text labels for percentages in each quadrant
+plot <- plot + geom_text(aes(x = 0.95, y = 1.1, label = paste(round(quadrant_percentages[2,2], 1), "%","\nIDHwt n = ",quadrant_counts[2,2])), color = "black") +
+  geom_text(aes(x = 0.05, y = 1.1, label = paste(round(quadrant_percentages[1,2], 1), "%","\nIDHwt n = ",quadrant_counts[1,2])), color = "black") +
+  geom_text(aes(x = 0.05, y = 0.25, label = paste(round(quadrant_percentages[1,1], 1), "%","\nIDHwt n = ",quadrant_counts[1,1])), color = "black") +
+  geom_text(aes(x = 0.97, y = 0.25, label = paste(round(quadrant_percentages[2,1], 1), "%","\nIDHwt n = ",quadrant_counts[2,1])), color = "black")
+
+saveRDS(filtered_data, file = "Results/Intermediate/IDHwt_pred.rds")
+ggsave("Figures/Figure2/in_silico_purification_above20samples.pdf", plot, width = 8, height = 6, dpi = 300)
+
+
+undetermined <- (filtered_data[((filtered_data$IDH_status %in% c("WT", "Mutant"))) & (filtered_data$GBM.x < 0.9) & (filtered_data$GBM.y < 0.9),])
+TCGA.supp[TCGA.supp$Case %in% format.TCGA.patient.names.to.short(undetermined$TCGA.identifier),]
+
+
+IDH.mutant.glioma <- all_preds2[(all_preds2$IDH_status %in% c("Mutant")) & (all_preds2$predicted_purity > 0.2),]
+plot <- ggplot(IDH.mutant.glioma,
+  aes(x = IDH.x, y = IDH.y, colour = IDH_status)) +
+  geom_point(position = position_jitter(width = 0.01, height = 0.01), size = 2) +
+  geom_hline(yintercept = 0.9, linetype = "dashed", color = "red") +
+  geom_vline(xintercept = 0.9, linetype = "dashed", color = "red") +
+  scale_colour_manual(values = idh_colors) +
+  theme_minimal() +
+  xlab("Original") +
+  ylab("In-silico purified") +
+  theme(text = element_text(size = 16))  # Adjust font size as needed
+ggsave("Figures/FigureS2/in_silico_purification_above20samples_IDHmut.pdf", plot, width = 8, height = 6, dpi = 300)
+
+
+
+```
+
+
+``` {r replot panels with the results, focusing on the 194 GBMs panel A}
+
+library(openxlsx)
+
+# Read our deconvolution results and predictions
+TCGA.deconvoluted <- openxlsx::read.xlsx("/Tables/Ceccarelli_reformat.vh240416.xlsx")
+
+# Filter to TCGA GBMs only, exclude 26 samples that are unlikely GBMs
+TCGA.deconvoluted = (TCGA.deconvoluted[TCGA.deconvoluted$category %in% c("gbm > 0.9, rtk2","gbm > 0.9, mes","unclass","gbm > 0.9, rtk1"),])
+
+# What is the purity range - for the manuscript
+min(TCGA.deconvoluted$purity)
+max(TCGA.deconvoluted$purity)
+
+method_name <- "K6"
+
+# Plot purity estimates by deconvolution vs ABSOLUTE (DNA sequencing)
+corr.value <- cor(TCGA.deconvoluted$purity,TCGA.deconvoluted$ABSOLUTE.purity, method = "pearson", use="complete.obs")
+
+ggplot(TCGA.deconvoluted, aes(x=purity, y=ABSOLUTE.purity)) + geom_point(size=3)  + 
+  theme_minimal() + ylab("WES-purity") + xlab("predicted purity") + ggtitle(paste0("Purity estimate by ",method_name,"\ncorr = ",sprintf("%.2f", corr.value),"\nn = ",sum(!is.na(TCGA.deconvoluted$purity) & !is.na(TCGA.deconvoluted$ABSOLUTE.purity)))) + guides(
+    colour = guide_legend(ncol = 2, override.aes = list(size=5)))  
+
+ggsave(paste0("/Figures/Figure2/TCGA_purity_GBMs.pdf"), width = 6, height = 4)
+
+
+# filter out 100% WES purity sample,s probably an artificat
+TCGA.deconvoluted2 = TCGA.deconvoluted[TCGA.deconvoluted$ABSOLUTE.purity < 1,]
+corr.value <- cor(TCGA.deconvoluted2$purity,TCGA.deconvoluted2$ABSOLUTE.purity, method = "pearson", use="complete.obs")
+
+ggplot(TCGA.deconvoluted2, aes(x=purity, y=ABSOLUTE.purity)) + geom_point(size=3)  + 
+  theme_minimal() + ylab("WES-purity") + xlab("predicted purity") + ggtitle(paste0("Purity estimate by ",method_name,"\ncorr = ",sprintf("%.2f", corr.value),"\nn = ",sum(!is.na(TCGA.deconvoluted2$purity) & !is.na(TCGA.deconvoluted2$ABSOLUTE.purity)))) + guides(
+    colour = guide_legend(ncol = 2, override.aes = list(size=5)))  
+
+ggsave(paste0("/Figures/Figure2/TCGA_purity_GBMs_WES_less_than_100.pdf"), width = 6, height = 4)
+```
+
+``` {r correlation between stromal and immune panel SB}
+
+library(openxlsx)
+
+# Read our deconvolution results and predictions
+TCGA.deconvoluted <- openxlsx::read.xlsx("/Tables/Ceccarelli_reformat.vh240416.xlsx")
+
+# Filter to TCGA GBMs only, exclude 26 samples that are unlikely GBMs
+TCGA.deconvoluted = (TCGA.deconvoluted[TCGA.deconvoluted$category %in% c("gbm > 0.9, rtk2","gbm > 0.9, mes","unclass","gbm > 0.9, rtk1"),])
+
+# What is the purity range - for the manuscript
+min(TCGA.deconvoluted$purity)
+max(TCGA.deconvoluted$purity)
+
+method_name <- "K6"
+
+# Plot purity estimates by deconvolution vs ABSOLUTE (DNA sequencing)
+corr.value <- cor(TCGA.deconvoluted$immune,TCGA.deconvoluted$ESTIMATE.stromal.score, method = "pearson", use="complete.obs")
+
+ggplot(TCGA.deconvoluted, aes(x=immune, y=ESTIMATE.stromal.score)) + geom_point(size=3)  + 
+  theme_minimal() + ylab("ESTIMATE stromal score") + xlab("predicted immune component size") + ggtitle(paste0("Deconvoluted immune vs ESTIMATE stromal\ncorr = ",sprintf("%.2f", corr.value),"\nn = ",sum(!is.na(TCGA.deconvoluted$immune) & !is.na(TCGA.deconvoluted$ESTIMATE.stromal.score)))) + guides(
+    colour = guide_legend(ncol = 2, override.aes = list(size=5)))  
+
+ggsave(paste0("/Figures/Figure2/TCGA_stromal_immune_GBMs.pdf"), width = 6, height = 4)
+```
+
+``` {r microenviorment as a function of sybtype panel B}
+
+max_pred_levels <- c("gbm > 0.9, mes" ,"gbm > 0.9, rtk1","gbm > 0.9, rtk2","unclass")
+TCGA.deconvoluted$category <- factor(TCGA.deconvoluted$category, levels = max_pred_levels)
+plot <- ggplot(TCGA.deconvoluted, aes(x = category, y = purity)) +
+  geom_boxplot() +
+  labs(x = "DKFZ classifier's reported DNA methylation class", y = "predicted purity") +
+  theme_minimal() +
+  theme(axis.text.x = element_text(angle = 90, hjust = 1))  # Rotate x-axis labels by 90 degrees
+print(plot)
+ggsave(paste0("/Figures/Figure2/microenviorment_as_function_of_sybtype.pdf"), width = 6, height = 4)
+
+# P values for manuscript
+t_test_result <- t.test(TCGA.deconvoluted[TCGA.deconvoluted$category == "unclass", "purity"], TCGA.deconvoluted[TCGA.deconvoluted$category %in% c("gbm > 0.9, mes" ,"gbm > 0.9, rtk1","gbm > 0.9, rtk2"), "purity"], alternative = "less")
+cat("p-value:", format(t_test_result$p.value, scientific = TRUE), "\n")
+
+
+t_test_result <- t.test(TCGA.deconvoluted[TCGA.deconvoluted$category == "gbm > 0.9, mes", "purity"], TCGA.deconvoluted[TCGA.deconvoluted$category %in% c("gbm > 0.9, rtk1","gbm > 0.9, rtk2"), "purity"], alternative = "less")
+cat("p-value:", format(t_test_result$p.value, scientific = TRUE), "\n")
+
+```
+
+
+``` {r correlation of classifier predictions and deconvoluted components just TCGA panel C}
+TCGA.GBMs.predictions.and.compositions2.long <- melt(TCGA.deconvoluted[,c("category","immune","glia","neuron")], id.vars = "category")
+TCGA.GBMs.predictions.and.compositions2.long$category <- factor(TCGA.GBMs.predictions.and.compositions2.long$category, levels = c("gbm > 0.9, mes" ,"gbm > 0.9, rtk1","gbm > 0.9, rtk2","unclass"))
+
+plot <- ggplot(TCGA.GBMs.predictions.and.compositions2.long, aes(x = category, y = value, fill = variable)) +
+  geom_boxplot() +
+  facet_wrap(~variable, scales = "free_y") +
+  labs(x = "DKFZ classifier's reported DNA methylation class", y = "Component size") +
+  theme_minimal() + 
+  theme(axis.text.x = element_text(angle = 90, hjust = 1))
+
+
+ggsave(paste0("/Figures/Figure2/microenviorment_as_function_of_sybtype_broken_to_components.pdf"), width = 6, height = 4)
+print(plot)
+
+
+# P values for manuscript TODO
+t_test_result <- t.test(TCGA.deconvoluted[TCGA.deconvoluted$category == "gbm > 0.9, mes", "immune"], TCGA.deconvoluted[TCGA.deconvoluted$category %in% c("unclass" ,"gbm > 0.9, rtk1","gbm > 0.9, rtk2"), "immune"], alternative = "greater")
+cat("p-value:", format(t_test_result$p.value, scientific = TRUE), "\n")
+
+t_test_result <- t.test(TCGA.deconvoluted[TCGA.deconvoluted$category == "gbm > 0.9, mes", "glia"], TCGA.deconvoluted[TCGA.deconvoluted$category %in% c("gbm > 0.9, rtk1","gbm > 0.9, rtk2"), "glia"], alternative = "greater")
+cat("p-value:", format(t_test_result$p.value, scientific = TRUE), "\n")
+
+
+t_test_result <- t.test(TCGA.deconvoluted[TCGA.deconvoluted$category == "unclass", "glia"], TCGA.deconvoluted[TCGA.deconvoluted$category %in% c("gbm > 0.9, rtk1","gbm > 0.9, rtk2"), "glia"], alternative = "greater")
+cat("p-value:", format(t_test_result$p.value, scientific = TRUE), "\n")
+
+
+
+t_test_result <- t.test(TCGA.deconvoluted[TCGA.deconvoluted$category == "unclass", "neuron"], TCGA.deconvoluted[TCGA.deconvoluted$category %in% c("gbm > 0.9, rtk1","gbm > 0.9, rtk2","gbm > 0.9, mes"), "neuron"], alternative = "greater")
+cat("p-value:", format(t_test_result$p.value, scientific = TRUE), "\n")
+
+```
+
+``` {r In-silico purification panel D}
+
+library(ggplot2)
+TCGA.deconvoluted <- openxlsx::read.xlsx("/Tables/Ceccarelli_reformat.vh240416.xlsx")
+
+# Add IDH mutant
+all.preds <- readRDS("/Tables/Classifier predictions/TCGA.predictions.ds240428.rds")
+all_preds_chr_status = read.table(file = "/Tables/Classifier predictions/TCGA.predictions.ds240428.csv", sep = "\t")
+# Sum score for GBM classification
+all.preds$GBM.x = all.preds$`GBM, RTK I.x` +  all.preds$`GBM, RTK II.x`+ all.preds$`GBM, MES.x` 
+all.preds$GBM.y = all.preds$`GBM, RTK I.y` +  all.preds$`GBM, RTK II.y` +  all.preds$`GBM, MES.y`
+
+all.preds$IDH.x = all.preds$`A IDH.x` +  all.preds$`A IDH, HG.x`+  all.preds$`O IDH.x` 
+all.preds$IDH.y = all.preds$`A IDH.y` +  all.preds$`A IDH, HG.y`+  all.preds$`O IDH.y` 
+
+TCGA.deconvoluted.GBM = TCGA.deconvoluted[!TCGA.deconvoluted$category %in% c("other, g34", "quality issue","other, idh", "other, lgg","other","other, k27"),]
+all.preds$category <- unlist(plyr::mapvalues((all.preds$TCGA.identifier), from=TCGA.deconvoluted.GBM$X22, to=TCGA.deconvoluted.GBM$category, warn_missing=F))
+all.preds$gbm_mcf_score <- unlist(plyr::mapvalues((all.preds$TCGA.identifier), from=TCGA.deconvoluted.GBM$X22, to=TCGA.deconvoluted.GBM$gbm.mcf.score, warn_missing=F))
+
+
+all.preds2 = all.preds[(all.preds$IDH_status == "Mutant") | (all.preds$category %in% c("unclass","gbm > 0.9, rtk1","gbm > 0.9, rtk2","gbm > 0.9, mes")),]
+
+# ToDo: consult with Volker: problem, there are a few vials for the same patient, so not we go from 194 to 217
+
+
+all.preds2$purity <- as.numeric(all.preds2$predicted_purity)
+
+# Create the scatter plot with jitter
+ggplot(all.preds2[(all.preds2$IDH_status %in% c("WT", "Mutant")) & (all.preds2$purity > 0.2),],
+       aes(x = GBM.x, y = GBM.y, colour = IDH_status)) +
+  geom_point(position = position_jitter(width = 0.05, height = 0.05), size = 2) +
+  geom_hline(yintercept = 0.9, linetype = "dashed", color = "red") +
+  geom_vline(xintercept = 0.9, linetype = "dashed", color = "red") +
+  theme_minimal() +
+  xlab("Original") +
+  ylab("In-silico purified")
+
+
+
+# Create the scatter plot for the classificartion scores
+filtered_data <- all.preds2[(all.preds2$IDH_status %in% c("WT", "Mutant")) & (all.preds2$purity > 0.2),]
+filtered_data <- filtered_data[order(filtered_data$IDH_status, decreasing = FALSE),]
+idh_colors <- c("WT" = "black", "Mutant" = "grey")  # You can replace these with the colors you want
+plot <- ggplot(filtered_data,
+               aes(x = GBM.x, y = GBM.y, colour = IDH_status)) +
+  geom_point(position = position_jitter(width = 0.01, height = 0.01), size = 2) +
+  geom_hline(yintercept = 0.9, linetype = "dashed", color = "red") +
+  geom_vline(xintercept = 0.9, linetype = "dashed", color = "red") +
+  scale_colour_manual(values = idh_colors) +
+  theme_minimal() +
+  xlab("Original") +
+  ylab("In-silico purified") +
+  theme(text = element_text(size = 16))  # Adjust font size as needed
+
+# For percentages: Filter data for IDH_status == "WT"
+filtered_data <- all.preds2[(all.preds2$IDH_status %in% c("WT", "Mutant")) & (all.preds2$IDH_status == "WT") & (all.preds2$purity > 0.2),]
+filtered_data <- filtered_data[order(filtered_data$IDH_status, decreasing = TRUE),]
+
+# Calculate counts and percentages for each quadrant
+quadrant_counts <- with(filtered_data, table(GBM.x > 0.9, GBM.y > 0.9))
+total_points <- sum(quadrant_counts)
+quadrant_percentages <- quadrant_counts / total_points * 100
+
+plot <- plot + theme(plot.margin = unit(c(0.1, 0.1, 0.1, 0.1), "cm")) # Adjust the margin values to fit the text
+ggsave("Figures/Figure2/in_silico_purification_no_text_above20samples.pdf", plot, width = 8, height = 6, dpi = 300)
+
+
+
+# Add text labels for percentages in each quadrant
+plot <- plot + geom_text(aes(x = 0.95, y = 1.1, label = paste(round(quadrant_percentages[2,2], 1), "%","\nIDHwt n = ",quadrant_counts[2,2])), color = "black") +
+  geom_text(aes(x = 0.05, y = 1.1, label = paste(round(quadrant_percentages[1,2], 1), "%","\nIDHwt n = ",quadrant_counts[1,2])), color = "black") +
+  geom_text(aes(x = 0.05, y = 0.25, label = paste(round(quadrant_percentages[1,1], 1), "%","\nIDHwt n = ",quadrant_counts[1,1])), color = "black") +
+  geom_text(aes(x = 0.97, y = 0.25, label = paste(round(quadrant_percentages[2,1], 1), "%","\nIDHwt n = ",quadrant_counts[2,1])), color = "black")
+ggsave("/Figures/Figure2/in_silico_purification_above20samples.pdf", plot, width = 8, height = 6, dpi = 300)
+
+# Do not filter to purity:
+
+# Create the scatter plot with jitter
+ggplot(all.preds2[(all.preds2$IDH_status %in% c("WT", "Mutant")) ,],
+       aes(x = GBM.x, y = GBM.y, colour = IDH_status)) +
+  geom_point(position = position_jitter(width = 0.05, height = 0.05), size = 2) +
+  geom_hline(yintercept = 0.9, linetype = "dashed", color = "red") +
+  geom_vline(xintercept = 0.9, linetype = "dashed", color = "red") +
+  theme_minimal() +
+  xlab("Original") +
+  ylab("In-silico purified")
+
+
+
+# Create the scatter plot for the classificartion scores
+filtered_data <- all.preds2[(all.preds2$IDH_status %in% c("WT", "Mutant")),]
+filtered_data <- filtered_data[order(filtered_data$IDH_status, decreasing = FALSE),]
+idh_colors <- c("WT" = "black", "Mutant" = "grey")  # You can replace these with the colors you want
+plot <- ggplot(filtered_data,
+               aes(x = GBM.x, y = GBM.y, colour = IDH_status)) +
+  geom_point(position = position_jitter(width = 0.01, height = 0.01), size = 2) +
+  geom_hline(yintercept = 0.9, linetype = "dashed", color = "red") +
+  geom_vline(xintercept = 0.9, linetype = "dashed", color = "red") +
+  scale_colour_manual(values = idh_colors) +
+  theme_minimal() +
+  xlab("Original") +
+  ylab("In-silico purified") +
+  theme(text = element_text(size = 16))  # Adjust font size as needed
+
+# For percentages: Filter data for IDH_status == "WT"
+filtered_data <- all.preds2[(all.preds2$IDH_status %in% c("WT", "Mutant")) & (all.preds2$IDH_status == "WT"),]
+filtered_data <- filtered_data[order(filtered_data$IDH_status, decreasing = TRUE),]
+
+# Calculate counts and percentages for each quadrant
+quadrant_counts <- with(filtered_data, table(GBM.x > 0.9, GBM.y > 0.9))
+total_points <- sum(quadrant_counts)
+quadrant_percentages <- quadrant_counts / total_points * 100
+
+plot <- plot + theme(plot.margin = unit(c(0.1, 0.1, 0.1, 0.1), "cm")) # Adjust the margin values to fit the text
+ggsave("Figures/Figure2/in_silico_purification_no_text.pdf", plot, width = 8, height = 6, dpi = 300)
+
+
+
+# Add text labels for percentages in each quadrant
+plot <- plot + geom_text(aes(x = 0.95, y = 1.1, label = paste(round(quadrant_percentages[2,2], 1), "%","\nIDHwt n = ",quadrant_counts[2,2])), color = "black") +
+  geom_text(aes(x = 0.05, y = 1.1, label = paste(round(quadrant_percentages[1,2], 1), "%","\nIDHwt n = ",quadrant_counts[1,2])), color = "black") +
+  geom_text(aes(x = 0.05, y = 0.25, label = paste(round(quadrant_percentages[1,1], 1), "%","\nIDHwt n = ",quadrant_counts[1,1])), color = "black") +
+  geom_text(aes(x = 0.97, y = 0.25, label = paste(round(quadrant_percentages[2,1], 1), "%","\nIDHwt n = ",quadrant_counts[2,1])), color = "black")
+ggsave("/Figures/Figure2/in_silico.pdf", plot, width = 8, height = 6, dpi = 300)
+
+#######################################################
+# Plot IDH scores
+
+# Create the scatter plot with jitter
+ggplot(all.preds2[(all.preds2$IDH_status %in% c("WT", "Mutant")) & (all.preds2$purity > 0.2),],
+       aes(x = GBM.x, y = GBM.y, colour = IDH_status)) +
+  geom_point(position = position_jitter(width = 0.05, height = 0.05), size = 2) +
+  geom_hline(yintercept = 0.9, linetype = "dashed", color = "red") +
+  geom_vline(xintercept = 0.9, linetype = "dashed", color = "red") +
+  theme_minimal() +
+  xlab("Original") +
+  ylab("In-silico purified")
+
+# Create the scatter plot for the classificartion scores
+filtered_data <- all.preds2[(all.preds2$IDH_status %in% c("WT", "Mutant")) & (all.preds2$purity > 0.2),]
+filtered_data <- filtered_data[order(filtered_data$IDH_status, decreasing = FALSE),]
+idh_colors <- c("WT" = "black", "Mutant" = "grey")  # You can replace these with the colors you want
+plot <- ggplot(filtered_data,
+               aes(x = IDH.x, y = IDH.y, colour = IDH_status)) +
+  geom_point(position = position_jitter(width = 0.01, height = 0.01), size = 2) +
+  geom_hline(yintercept = 0.9, linetype = "dashed", color = "red") +
+  geom_vline(xintercept = 0.9, linetype = "dashed", color = "red") +
+  scale_colour_manual(values = idh_colors) +
+  theme_minimal() +
+  xlab("Original") +
+  ylab("In-silico purified") +
+  theme(text = element_text(size = 16))  # Adjust font size as needed
+
+plot <- plot + theme(plot.margin = unit(c(0.1, 0.1, 0.1, 0.1), "cm")) # Adjust the margin values to fit the text
+ggsave("Figures/Figure2/in_silico_purification_no_text_above20samples_IDHscores.pdf", plot, width = 8, height = 6, dpi = 300)
+
+
+
+``` 

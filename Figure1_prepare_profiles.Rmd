@@ -1,0 +1,895 @@
+---
+title: "Figure1"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+options(max.print = 1000)
+options(stringsAsFactors = FALSE)
+options(scipen = 999)
+
+library("minfi")
+#library("impute")
+
+library(dplyr)
+library(Matrix)
+library(utils)
+library(useful)
+library(data.table)
+library(tools)
+library(gplots)
+library(ggplot2)
+library(corrplot)
+```
+```{r map directories}
+resources.dir <- "<your resource (public datasets) dir here>"
+results.dir <- "<your results dir here>"
+figures.dir <- "<your resource figures here>"
+```
+
+```{r functions}
+### functions
+update_h <- function(v, w, h) {
+  h <- h * ((t(w) %*% v) / (t(w) %*% w %*% h))       # multiplicative, adaptive learning rate
+  # h <- h + 0.001 * ((t(w) %*% v) - (t(w) %*% w %*% h))  # additive, fixed learning rate
+  # h[h<0.001] <- 0.001      # non-negative, not necesssary for multiplicative
+  h <- t(t(h)/colSums(h))  # sum = 1
+  return(h)
+}
+
+update_w <- function(v, w, h) {
+  w <- w * ((v %*% t(h)) / (w %*% h %*% t(h)))       # multiplicative, adaptive learning rate
+  # w <- w + 0.001 * ((v %*% t(h)) - (w %*% h %*% t(h)))  # additive, fixed learning rate
+  # w[w<0.001] <- 0.001   # methylation values > 0, not necesssary for multiplicative
+  w[w>1] <- 1     # methylation values < 1
+  return(w)
+}
+
+cost <- function(v, w, h) sqrt(sum((v - (w %*% h))^2))
+# loop
+loop_hw <- function(v, k, i.max=5000, i.min=50, i.stop=1e-6, seed=123, verbose=FALSE,
+                    w.init=NULL, w.to.preserve=NULL, h.init=NULL, h.fix=FALSE, h.skip=FALSE) {
+ 
+  # estimates w and h for given v:
+  # partial or full w can be supplied for initialization (w.init parameter). NAs will be filled with random values.
+  # some or all w columns can be preserved (w.to.preserve parameter, column indices). if all columns are preserved, only h is estimated.
+  # partial or full h can be supplied for initialization (h.init parameter). NAs will be filled with random values.
+  # h can be preserved (h.fix parameter), only w is estimated.
+  # h can also be preserved only for the first n iterations (h.skip parameter).
+  
+  # initialize w
+  if(is.null(w.init)) w.init <- matrix(NA, nrow=nrow(v), ncol=k)        # create w.init if not supplied
+  if(nrow(w.init)!=nrow(v) | ncol(w.init)!=k) stop("w.init has wrong dimensions")
+  if(length(setdiff(w.to.preserve, seq(k))>0)) stop("w.to.preserve larger than k")
+  w.fix <- all(seq(k) %in% w.to.preserve)
+  
+  set.seed(seed)
+  w.init[is.na(w.init)] <- runif(sum(is.na(w.init)), 0.1, 0.9)          # fill NAs with random values
+  
+  # initialize h
+  if(is.null(h.init)) h.init <- matrix(NA, nrow=k, ncol=ncol(v))        # create h.init if not supplied
+  if(nrow(h.init)!=k) stop("h.init has wrong dimensions (K)")
+  if(ncol(h.init)!=ncol(v)) stop("h.init has wrong dimensions (samples)")
+  
+  set.seed(seed)
+  h.init[is.na(h.init)] <- runif(sum(is.na(h.init)), 0.1, 0.9)          # fill NAs with random values
+
+  # loop
+  w <- w.init
+  h <- h.init
+  c.all <- cost(v, w, h)
+  
+  for(i in seq(i.max)) {
+    if(verbose) message(".", appendLF = FALSE)
+    
+    # update h
+    if(!h.fix & i>h.skip) h <- update_h(v, w, h)
+    
+    # update w
+    if(!w.fix) w <- update_w(v, w, h)
+    if(length(w.to.preserve)) w[, w.to.preserve] <- w.init[, w.to.preserve]
+    
+    # cost
+    c.all <- c(c.all, cost(v, w, h))
+    if(diff(tail(c.all, 2))>0) warning("cost function increase!")
+    
+    # stop criteria
+    if(i >= i.min & -diff(tail(c.all, 2))/tail(c.all, 1) < i.stop) {
+      if(verbose) message(" ", i)
+      break
+    }
+    
+    if(verbose & i %% 50 == 0) message(" ", i) 
+  }
+  
+  # return
+  return(list(v=v, h=h, w=w, wh=w%*%h, c.all=c.all))
+}
+
+
+# heatmap
+heatmap.meth <- function(x, Rowv=NA, Colv=NA, scale="n", zlim=c(0, 1), useRaster=TRUE, col=colorRampPalette(c("blue", "white", "red"))(1000), ...) {
+  heatmap(x, Rowv=Rowv, Colv=Colv, scale=scale, zlim=zlim, useRaster=useRaster, col=col, ...)
+}
+```
+```{r compute meta-programs for cell types}
+## load imputed b
+load(paste0(resources.dir,"Bulk_cohorts/DKFZ/cappergasp_betavalues.RData"))
+
+# annotations
+a <- read.table(paste0(resources.dir,"Bulk_cohorts/DKFZ/idat2name.txt"))
+colnames(b) <- a$V1[match(colnames(b), a$V2)]
+
+# Short list of variable probes
+j <- sort(names(sort(apply(b, 1, sd), decreasing = TRUE)[1:5000]))
+x <- b[j, ]
+dim(x)
+
+# hc
+x.hc1 <- hclust(dist(x), method = "average")
+x.hc2 <- hclust(dist(t(x)), method = "average")
+
+# reference-free deconvolution
+nmf1 <- lapply(seq(10), function(k) {
+  message("k ", k)
+  lapply(seq(10), function(seed) {
+    message("rep ", seed)
+    loop_hw(x, k, seed = seed, verbose = FALSE)
+  })
+})
+
+# check replicates
+sapply(nmf1, sapply, function(i) length(i[["c.all"]]))  # iterations
+
+c.all.cbind <- sapply(nmf1, sapply, function(i) tail(i[["c.all"]], 1))
+dim(c.all.cbind)
+plot(rep(seq(10), each=10), unlist(c.all.cbind), ylim=c(0, 200))
+
+# only use best
+c.all.cbind.which.min <- apply(c.all.cbind, 2, which.min)
+nmf1.best <- lapply(seq(10), function(k) nmf1[[k]][[c.all.cbind.which.min[k]]])
+
+# check heatmaps
+# h - weight of meta programs in each sample
+# w - meta programs
+
+# hc
+x.hc1 <- hclust(dist(x), method = "average")
+x.hc2 <- hclust(dist(t(x)), method = "average")
+
+heatmap.meth(nmf1.best[[1]]$v[x.hc1$order, ], Colv=as.dendrogram(x.hc2), main="input")
+heatmap.meth(nmf1.best[[1]]$wh[x.hc1$order, ], Colv=as.dendrogram(x.hc2), main="k=1")
+
+for(k in 2:10) heatmap.meth(nmf1.best[[k]]$wh[x.hc1$order, ], Colv=as.dendrogram(x.hc2), main=k)
+for(k in 2:10) heatmap.meth(nmf1.best[[k]]$w[x.hc1$order, ], main=k)
+for(k in 2:10) heatmap.meth(nmf1.best[[k]]$h, Colv=as.dendrogram(x.hc2), main=k)
+
+for(k in 4:6) barplot(nmf1.best[[k]]$h[, x.hc2$order], col=rainbow(k), border = FALSE, las=2, cex.names = 1/3, ylim=c(0, 1), main=k)
+
+# compare meta-profiles
+heatmap.meth(cbind(nmf1.best[[4]]$w, nmf1.best[[5]]$w, nmf1.best[[6]]$w, nmf1.best[[7]]$w)[x.hc1$order, ], Colv=NULL,
+             labCol=paste0("metaprofile ", unlist(lapply(4:7, seq)), "/", rep(4:7, 4:7)))
+
+
+# Plots for paper
+pdf(file=paste0(figures.dir,"FigureS1/DKFZ_deconvoluted_to_cell_types_input.pdf"))
+heatmap.meth(nmf1.best[[5]]$v[x.hc1$order, ], Colv=as.dendrogram(x.hc2), main="DKFZ input for cell types")
+dev.off()
+pdf(file=paste0(figures.dir,"FigureS1/DKFZ_deconvoluted_to_cell_types_5meta_profiles.pdf"))
+heatmap.meth(nmf1.best[[5]]$w[x.hc1$order, ], main="Cell types meta profiles")
+dev.off()
+
+# k=5 looks very resonable
+# metaprofile 1/5 immune
+# metaprofile 2/5 neuron
+# metaprofile 3/5 glia
+# metaprofile 4/5 and 5/5 are malignant
+NON.MALIGNANT.METAPROFILES <- c(1,2,3)
+
+# Freeze the loadings (cell state composition) and calc w again using all CpGs
+nmf1.k5.full <- loop_hw(b, k = 5, h.init = nmf1.best[[5]]$h, h.fix = TRUE, verbose = TRUE)
+#nmf1.k5.full$h <- t(t(nmf1.k5.full$h)/colSums(nmf1.k5.full$h))  # sum = 1
+  
+plot(nmf1.k5.full$c.all)
+#nmf1.k5.full <- readRDS(file = paste0(results.dir,"Profiles/nmf1.k5.full.rds"))
+
+cellstates.proportions.DKFZ <- as.data.frame(t((nmf1.k5.full$h)))
+ggplot(cellstates.proportions.DKFZ, aes(x=V1, y=V4)) + geom_point()  + theme_minimal() 
+
+heatmap.meth(nmf1.best[[1]]$v[x.hc1$order, ], Colv=as.dendrogram(x.hc2), main="input")
+heatmap.meth(nmf1.best[[5]]$wh[x.hc1$order, ], Colv=as.dendrogram(x.hc2), main="top 5k")
+heatmap.meth(nmf1.k5.full$wh[j, ][x.hc1$order, ], Colv=as.dendrogram(x.hc2), main="full")  # looks exactly the same
+
+
+pdf(file=paste0(figures.dir,"FigureS1/DKFZ_deconvoluted_to_cell_types.pdf"))
+barplot(nmf1.best[[5]]$h[, x.hc2$order], col=rainbow(k), border = FALSE, las=2, cex.names = 1/3, ylim=c(0, 1), main="DKFZ samples deconvoluted to main cell types")
+dev.off()
+
+pdf(file=paste0(figures.dir,"FigureS1/DKFZ_input_to_deconvoluted_to_cell_types_same_order.pdf"))
+heatmap.meth(nmf1.best[[5]]$v[x.hc1$order, x.hc2$order],  main="DKFZ input for cell types")
+dev.off()
+
+# Play with plotting order
+tumor.classes <- colnames(nmf1.best[[5]]$v)
+tumor.classes <- unlist(lapply(gsub("RTK_I", "RTKI", tumor.classes), function(x) x))
+tumor.classes <- unlist(lapply(gsub("RTK_II", "RTKII", tumor.classes), function(x) x))
+tumor.classes <- unlist(lapply(strsplit(tumor.classes, "_"), function(x) x[2]))
+
+
+# Desired order of labels
+desired_order <- c("RTKII", "RTKI", "MES", "INFLAM", "REACT", "Neuron", "Glia","HEMI")
+df_t <- t(nmf1.best[[5]]$v)
+df_t <- data.frame(df_t)
+df_t$label <- tumor.classes
+df_t$label <- factor(df_t$label, levels = desired_order)
+
+# Sort the dataframe based on the label
+df_t <- df_t[order(df_t$label), ]
+df_sorted <- t(df_t[, -ncol(df_t)])
+df_sorted <- as.data.frame(df_sorted)
+
+pdf(file=paste0(figures.dir,"FigureS1/DKFZ_deconvoluted_to_cell_types_input.pdf"))
+a <- heatmap.meth(as.matrix(df_sorted), Rowv=as.dendrogram(x.hc1), main="DKFZ input for cell types")
+
+#hc <- hclust(dist(as.matrix(df_sorted)))
+#row_order <- hc$order
+
+#heatmap.meth(as.matrix(df_sorted[x.hc1$order, ]), Rowv=as.dendrogram(x.hc1), main="DKFZ input for cell types")
+dev.off()
+
+pdf(file=paste0(figures.dir,"FigureS1/DKFZ_deconvoluted_to_cell_types.pdf"))
+df_t <- t(nmf1.best[[5]]$h)
+df_t <- data.frame(df_t)
+df_t$label <- tumor.classes
+df_t$label <- factor(df_t$label, levels = desired_order)
+
+# Sort the dataframe based on the label
+df_t <- df_t[order(df_t$label), ]
+df_sorted <- t(df_t[, -ncol(df_t)])
+df_sorted <- as.data.frame(df_sorted)
+barplot(as.matrix(df_sorted), col=rainbow(k), border = FALSE, las=2, cex.names = 1/3, ylim=c(0, 1), main="DKFZ samples deconvoluted to main cell types")
+dev.off()
+
+pdf(file=paste0(figures.dir,"FigureS1/DKFZ_deconvoluted_to_cell_types_5meta_profiles.pdf"))
+heatmap.meth(nmf1.best[[5]]$w[a$rowInd, ], main="Cell types meta profiles")
+dev.off()
+```
+####### CELL STATES META PROGRAMS  ################
+``` {r Freeze the cell types meta-programs, compute the cell states meta-programs}
+## load remaining imputed tumors
+load(paste0(resources.dir,"Bulk_cohorts/DKFZ/capper_glioma_betavalues.RData"))
+a <- read.table(paste0(resources.dir,"Bulk_cohorts/DKFZ/idat2name_capper_glioma.txt"))
+colnames(b) <- a$V1[match(colnames(b), a$V2)]
+GBM.samples <- b[, colnames(b)[grep("GBM", colnames(b))]] # Take only GBMs
+
+# Filter to the probes that where selected by the cell types
+#GBM.samples <- GBM.samples[keep.CpGs.afetr.sc.filtering,]
+
+# Select the variable probes among GBMs
+j.cell.states <- sort(names(sort(apply(GBM.samples, 1, sd), decreasing = TRUE)[1:5000]))
+x.cell.states <- GBM.samples[j.cell.states, ]
+dim(x.cell.states)
+x.cell.states.hc1 <- hclust(dist(x.cell.states))
+x.cell.states.hc2 <- hclust(dist(t(x.cell.states)))
+
+
+# Choose a K:
+
+# select the probes that are in the cell types meta profiles (and make sure everything is in the same order)
+nmf1.k5.match.gbm = nmf1.k5.full$w[rownames(nmf1.k5.full$w) %in% j.cell.states,]
+nmf1.k5.match.gbm <- nmf1.k5.match.gbm[j.cell.states, NON.MALIGNANT.METAPROFILES]
+x.cell.states <- x.cell.states[j.cell.states,]
+
+## NMF for the cell states while freezing the cell types metaprofiles
+K = 6
+l <- matrix( ncol = K-ncol(nmf1.k5.match.gbm), nrow = nrow(x.cell.states))
+nmf1.k5.match.gbm <- cbind(nmf1.k5.match.gbm, l)
+#gbm.cell.types <- loop_hw(x.cell.states, k = K, w.init = nmf1.k5.match.gbm,  w.to.preserve = c(1,2,3),verbose = TRUE)
+#plot(gbm.cell.types$c.all)
+
+# reference-free deconvolution
+nmf2.choose.K <- lapply(seq(5,10), function(k) {
+  message("k ", k)
+  lapply(seq(10), function(seed) {
+    message("rep ", seed)
+    nmf1.k5.match.gbm = nmf1.k5.full$w[rownames(nmf1.k5.full$w) %in% j.cell.states,]
+    l <- matrix( ncol = k-ncol(nmf1.k5.match.gbm), nrow = nrow(x.cell.states))
+    nmf1.k5.match.gbm <- cbind(nmf1.k5.match.gbm, l)
+    loop_hw(x.cell.states, k = k, w.init = nmf1.k5.match.gbm,  w.to.preserve = c(1,2,3),verbose = TRUE)
+  })
+})
+nmf2.choose.K3 = loop_hw(x.cell.states, k = 3, w.init = nmf1.k5.match.gbm[,c(1,2,3)],  w.to.preserve = c(1,2,3),verbose = TRUE)
+nmf2.choose.K4 = loop_hw(x.cell.states, k = 4, w.init = nmf1.k5.match.gbm[,c(1,2,3,4)],  w.to.preserve = c(1,2,3),verbose = TRUE)
+
+
+# check replicates
+sapply(nmf2.choose.K, sapply, function(i) length(i[["c.all"]]))  # iterations
+c.all.cbind <- sapply(nmf2.choose.K, sapply, function(i) tail(i[["c.all"]], 1))
+dim(c.all.cbind)
+c.all.cbind <- c(nmf2.choose.K3$c.all[length(nmf2.choose.K3$c.all)],nmf2.choose.K4$c.all[length(nmf2.choose.K4$c.all)],c.all.cbind[10,])
+names(c.all.cbind) <- seq(3,10)
+pdf(file = paste0(figures.dir,"FigureS1/NMF_error.pdf", width = 4, height = 3))
+plot(c.all.cbind, ylim=c(220, 500), ylab="NMF fitting error", xlab="Number of components (K)", xaxt='n')
+axis(1, at = seq(1,8),labels=seq(3,10))
+dev.off()
+pdf(file = paste0(figures.dir,"FigureS1/NMF_error_4_10.pdf"), width = 4, height = 3)
+plot(c.all.cbind[2:10], ylim=c(220, 330), ylab="NMF fitting error", xlab="Number of components (K)", xaxt='n')
+axis(1, at = seq(1,7),labels=seq(4,10))
+dev.off()
+
+# Calc replicas to see how stable the malignant meta profiles are
+NUM.REPS = 10
+nmf1.k5.match.gbm.replicas <- 
+  lapply(seq(NUM.REPS), function(seed) {
+    message("rep ", seed)
+    loop_hw(x.cell.states, k = K, w.init = nmf1.k5.match.gbm, w.to.preserve = c(1,2,3),seed = seed, verbose = TRUE)
+  })
+
+# reorder replicas to match the meta profiles
+first.rep <- nmf1.k5.match.gbm.replicas[[1]]$w
+for (curr.rep.i in seq(2,NUM.REPS)){
+  print(curr.rep.i)
+  curr.rep <- nmf1.k5.match.gbm.replicas[[curr.rep.i]]$w
+  
+  # Finding matching meta profile
+  cor.mat <- cor(first.rep, curr.rep)
+  reorder.guide <- cbind(1:nrow(cor.mat), max.col(cor.mat, 'first'))
+  
+  #reorder
+  if (length(unique(reorder.guide[,2])) < K){
+    print ("ERROR:rep meta profile matched more than one in the original profiles")
+  }
+  else{
+    
+  }
+    nmf1.k5.match.gbm.replicas[[curr.rep.i]]$w <- nmf1.k5.match.gbm.replicas[[curr.rep.i]]$w[,reorder.guide[,2]]
+    nmf1.k5.match.gbm.replicas[[curr.rep.i]]$h <- nmf1.k5.match.gbm.replicas[[curr.rep.i]]$h[reorder.guide[,2],]
+}
+
+# check replicates
+c.all.cbind <- sapply(nmf1.k5.match.gbm.replicas, function(i) tail(i[["c.all"]], 1))
+plot(seq(NUM.REPS), unlist(c.all.cbind), ylim=c(0, 600))
+
+h.all.cbind <-do.call("cbind", lapply(nmf1.k5.match.gbm.replicas, "[[", "w"))
+a<-rep(seq(NUM.REPS), each=K)
+b<-rep(seq(1,K),NUM.REPS)
+colnames(h.all.cbind) <- paste0(a,".",b)
+
+corrplot(cor(h.all.cbind), method="color",tl.cex = 0.5)
+heatmap.2(as.matrix(cor(h.all.cbind)), col=redgreen(75),
+          key=TRUE, symkey=FALSE, density.info="none",cexRow=0.5,cexCol=0.5,margins=c(12,8),trace="none",srtCol=90)
+
+hclust_avg <- hclust(as.dist((cor(h.all.cbind))))
+plot(hclust_avg)
+
+# Choose the best run
+nmf2.best <- nmf1.k5.match.gbm.replicas[which.min(c.all.cbind)][[1]]
+
+# w.cell.states.meta.programs - cell state meta profiles
+heatmap(nmf2.best$w[x.cell.states.hc1$order, ], Rowv=NA, scale="n", zlim=c(0, 1), Colv=NA,
+        useRaster=TRUE, col=colorRampPalette(c("blue", "white", "red"))(1000))
+heatmap(nmf2.best$h[,x.cell.states.hc2$order], Rowv=NA, scale="n", zlim=c(0, 1), Colv=NA,
+        useRaster=TRUE, col=colorRampPalette(c("blue", "white", "red"))(1000))
+
+heatmap.meth(nmf2.best$v[x.cell.states.hc1$order, ], Colv=as.dendrogram(x.cell.states.hc2), main="DKFZ inpur for cell types")
+
+
+barplot(nmf2.best$h[, x.hc2$order], col=rainbow(k), border = FALSE, las=2, cex.names = 1/3, ylim=c(0, 1), main="DKFZ samples deconvoluted to main cell states")
+
+
+# Calc genome wide
+K = 6
+nmf1.k6.full.match.gbm <- nmf1.k5.full$w[, NON.MALIGNANT.METAPROFILES]
+l <- matrix( ncol = K-ncol(nmf1.k6.full.match.gbm), nrow = nrow(GBM.samples))
+nmf1.k6.full.match.gbm <- cbind(nmf1.k6.full.match.gbm, l)
+nmf.cell.state.k5.full <- loop_hw(GBM.samples, k = K, w.init = nmf1.k6.full.match.gbm, w.to.preserve = c(1,2,3), h.init = nmf2.best$h, h.fix = TRUE, verbose = TRUE)
+plot(nmf.cell.state.k5.full$c.all)
+
+w.cell.states.meta.profiles.freeze.cell.types <- as.data.table(nmf.cell.state.k5.full$w)
+w.cell.states.meta.profiles.freeze.cell.types$probe <- rownames(nmf.cell.state.k5.full$w)
+
+
+
+
+# Play with plotting order
+tumor.classes <- colnames(nmf2.best$v)
+tumor.classes <- unlist(lapply(gsub("RTK_I", "RTKI", tumor.classes), function(x) x))
+tumor.classes <- unlist(lapply(gsub("RTK_II", "RTKII", tumor.classes), function(x) x))
+tumor.classes <- unlist(lapply(strsplit(tumor.classes, "_"), function(x) x[2]))
+
+#nmf2.best$h[, x.hc2$order]
+# Desired order of labels
+desired_order <- c("RTKII", "RTKI", "MES", "INFLAM", "REACT", "Neuron", "Glia","HEMI")
+df_t <- t(nmf2.best$v)
+df_t <- data.frame(df_t)
+df_t$label <- tumor.classes
+df_t$label <- factor(df_t$label, levels = desired_order)
+
+# Sort the dataframe based on the label
+df_t <- df_t[order(df_t$label), ]
+df_sorted <- t(df_t[, -ncol(df_t)])
+df_sorted <- as.data.frame(df_sorted)
+
+pdf(file=paste0(figures.dir,"FigureS1/DKFZ_deconvoluted_to_cell_states_input.pdf"))
+a <- heatmap.meth(as.matrix(df_sorted), Rowv=as.dendrogram(x.cell.states.hc1), main="DKFZ input for cell states")
+dev.off()
+
+pdf(file=paste0(figures.dir,"FigureS1/DKFZ_deconvoluted_to_cell_states.pdf"))
+df_t <- t(nmf2.best$h)
+df_t <- data.frame(df_t)
+df_t$label <- tumor.classes
+df_t$label <- factor(df_t$label, levels = desired_order)
+
+# Sort the dataframe based on the label
+df_t <- df_t[order(df_t$label), ]
+df_sorted <- t(df_t[, -ncol(df_t)])
+df_sorted <- as.data.frame(df_sorted)
+barplot(as.matrix(df_sorted), col=rainbow(k), border = FALSE, las=2, cex.names = 1/3, ylim=c(0, 1), main="DKFZ samples deconvoluted to main cell types")
+dev.off()
+
+pdf(file=paste0(figures.dir,"FigureS1/DKFZ_deconvoluted_to_cell_states_6meta_profiles.pdf"))
+heatmap.meth(nmf2.best$w[a$rowInd, ], main="Cell state meta profiles")
+dev.off()
+
+#saveRDS(w.cell.states.meta.profiles.freeze.cell.types, file = paste0(results.dir,"publish/Profiles/w.cell.states.meta.programs.full.K6.freeze.GBM.rds"))
+```
+
+``` {r get replicas of cell type and cell state meta profiles}
+
+## load imputed b
+load(paste0(resources.dir,"/Bulk_cohorts/DKFZ/cappergasp_betavalues.RData"))
+
+# annotations
+a <- read.table(paste0(resources.dir,"/Bulk_cohorts/DKFZ/idat2name.txt"))
+colnames(b) <- a$V1[match(colnames(b), a$V2)]
+
+# Short list of variable probes
+j <- sort(names(sort(apply(b, 1, sd), decreasing = TRUE)[1:5000]))
+x <- b[j, ]
+controls_and_low_purity_GBM_betas <- x
+controls_and_low_purity_GBM_betas_full <- b
+
+## load remaining imputed tumors
+load(paste0(resources.dir,"Bulk_cohorts/DKFZ/capper_glioma_betavalues.RData"))
+a <- read.table(paste0(resources.dir,"Bulk_cohorts/DKFZ/idat2name_capper_glioma.txt"))
+colnames(b) <- a$V1[match(colnames(b), a$V2)]
+GBM.betas.full <- b[, colnames(b)[grep("GBM", colnames(b))]] # Take only GBMs
+
+# Select the variable probes among GBMs
+j.cell.states <- sort(names(sort(apply(GBM.samples, 1, sd), decreasing = TRUE)[1:5000]))
+GBM_betas <- GBM.betas.full[j.cell.states, ]
+
+# Calc replicas for NMF1 and NMF2
+meta.profiles.replicas <- list()
+
+NUM.REPS = 10
+K1 = 5
+K2 = 6
+NON.MALIGNANT.METAPROFILES <- c(1,2,3)
+
+for (i in seq(1,NUM.REPS)){
+
+  # NMF1 with variable CpGs
+  nmf1_variable_CpGs <- loop_hw(controls_and_low_purity_GBM_betas, K1, seed = i, verbose = FALSE)
+  
+  # NMF1 with all CpGs
+  nmf1_full <- loop_hw(controls_and_low_purity_GBM_betas_full, k = K1, h.init = nmf1_variable_CpGs$h, h.fix = TRUE, seed = i,  verbose = TRUE)
+  
+  # Reorder component such that we maintain the NON.MALIGNANT.METAPROFILES order
+  first.rep <- nmf1.k5.full$w
+  curr.rep <- nmf1_full$w
+  # Finding matching meta profile
+  cor.mat <- cor(first.rep, curr.rep)
+  reorder.guide <- cbind(1:nrow(cor.mat), max.col(cor.mat, 'first'))
+  
+  #reorder
+  if (length(unique(reorder.guide[,2])) < K1){
+    print ("ERROR:rep meta profile matched more than one in the original profiles")
+  }
+  else{
+    nmf1_full$w <- nmf1_full$w[,reorder.guide[,2]]
+    nmf1_full$h <- nmf1_full$h[reorder.guide[,2],]
+  }
+
+  # NMF 2 with variable CpGs:
+  # select the probes that are in the cell types meta profiles (and make sure everything is in the same order)
+  nmf1.k5.match.gbm = nmf1_full$w[rownames(nmf1_full$w) %in% j.cell.states,]
+  nmf1.k5.match.gbm <- nmf1.k5.match.gbm[j.cell.states, NON.MALIGNANT.METAPROFILES]
+  GBM_betas <- GBM_betas[j.cell.states,]
+  l <- matrix( ncol = K2-ncol(nmf1.k5.match.gbm), nrow = nrow(GBM_betas))
+  nmf1.k5.match.gbm <- cbind(nmf1.k5.match.gbm, l)
+  nmf2_variable_CpGs <- loop_hw(GBM_betas, k = K2, w.init = nmf1.k5.match.gbm,  w.to.preserve = c(1,2,3), seed = i, verbose = TRUE)
+  
+  # NMF2 with all CpGs
+  nmf1.k6.full.match.gbm <- nmf1_full$w[, NON.MALIGNANT.METAPROFILES]
+  l <- matrix( ncol = K2-ncol(nmf1.k6.full.match.gbm), nrow = nrow(GBM.samples))
+  nmf1.k6.full.match.gbm <- cbind(nmf1.k6.full.match.gbm, l)
+  meta.profiles.replicas[[i]] <- loop_hw(GBM.betas.full, k = K, w.init = nmf1.k6.full.match.gbm, w.to.preserve = c(1,2,3), h.init = nmf2_variable_CpGs$h, h.fix = TRUE, seed = i,  verbose = TRUE)
+  
+   # Reorder component such that we maintain the NON.MALIGNANT.METAPROFILES order
+  first.rep <- nmf.cell.state.k5.full$w
+  curr.rep <- meta.profiles.replicas[[i]]$w
+  # Finding matching meta profile
+  cor.mat <- cor(first.rep, curr.rep)
+  reorder.guide <- cbind(1:nrow(cor.mat), max.col(cor.mat, 'first'))
+  
+  #reorder
+  if (length(unique(reorder.guide[,2])) < K2){
+    print ("ERROR:rep meta profile matched more than one in the original profiles")
+  }
+  else{
+    meta.profiles.replicas[[i]]$w <- meta.profiles.replicas[[i]]$w[,reorder.guide[,2]]
+    meta.profiles.replicas[[i]]$h <- meta.profiles.replicas[[i]]$h[reorder.guide[,2],]
+  }
+}
+
+
+
+# check replicates
+c.all.cbind <- sapply(meta.profiles.replicas, function(i) tail(i[["c.all"]], 1))
+plot(seq(NUM.REPS), unlist(c.all.cbind), ylim=c(0, 600))
+
+h.all.cbind <-do.call("cbind", lapply(meta.profiles.replicas, "[[", "w"))
+a<-rep(seq(NUM.REPS), each=K)
+b<-rep(seq(1,K),NUM.REPS)
+colnames(h.all.cbind) <- paste0(a,".",b)
+
+corrplot(cor(h.all.cbind), method="color",tl.cex = 0.5)
+
+heatmap.2(as.matrix(cor(h.all.cbind[j.cell.states,])), col=redgreen(75),
+          key=TRUE, symkey=FALSE, density.info="none",cexRow=0.5,cexCol=0.5,margins=c(12,8),trace="none",srtCol=90)
+
+```
+
+
+``` {r trash this}
+
+
+# reorder replicas to match the meta profiles
+K = 5
+first.rep <- nmf1.k5.replicas[[1]]$w
+for (curr.rep.i in seq(2,NUM.REPS)){
+  print(curr.rep.i)
+  curr.rep <- nmf1.k5.replicas[[curr.rep.i]]$w
+  
+  # Finding matching meta profile
+  cor.mat <- cor(first.rep, curr.rep)
+  reorder.guide <- cbind(1:nrow(cor.mat), max.col(cor.mat, 'first'))
+  
+  #reorder
+  if (length(unique(reorder.guide[,2])) < K){
+    print ("ERROR:rep meta profile matched more than one in the original profiles")
+  }
+  else{
+    
+  }
+    nmf1.k5.replicas[[curr.rep.i]]$w <- nmf1.k5.replicas[[curr.rep.i]]$w[,reorder.guide[,2]]
+    nmf1.k5.replicas[[curr.rep.i]]$h <- nmf1.k5.replicas[[curr.rep.i]]$h[reorder.guide[,2],]
+}
+
+# Calc genome wide
+nmf1.k5.replicas.full <- list()
+for (curr.rep.i in seq(1,NUM.REPS))
+{
+  print(curr.rep.i)
+  nmf1.k5.replicas.full[[curr.rep.i]] <- loop_hw(b, k = 5, h.init = nmf1.k5.replicas[[curr.rep.i]]$h, h.fix = TRUE, verbose = TRUE)
+}
+
+
+for (curr.rep.i in seq(1,NUM.REPS))
+{
+  print(curr.rep.i)
+  write.csv(nmf1.k5.replicas.full[[curr.rep.i]]$w,file = <file location>, quote = FALSE, sep = "\t")
+}
+
+
+malignant.n.nonmalignant.profiles2 <- readRDS(file = <file location>)
+
+# translate TCGA data to loci, so to match scDNAme profiles
+cpg.annotation <- readRDS(file = paste0(Datasets.dir,"/datasets/tcga2016/GBMLGG.methylation450.anno.rds"))
+cpg.annotation$chr <- as.factor(cpg.annotation$chr)
+# Todo: ask Volker, I did not merge strands because I don't see a clear starnd patterns
+cpg.annotation[order( cpg.annotation[,'chr'], cpg.annotation[,'pos'] ),]
+cpg.annotation <- tibble::rownames_to_column(cpg.annotation, "probe")
+g.covered.site <- as.data.table(merge(cpg.annotation, malignant.n.nonmalignant.profiles2, by.x =c ("chr", "pos"), by.y = c("Chromosome", "Start"), all = FALSE))
+
+# remove these profiles for now
+g.covered.site[,IDHmut_malignant:=NULL]
+g.covered.site[,macrophages:=NULL]
+g.covered.site[,normal:=NULL]
+
+# Merge profiles, w and annotation
+
+g.covered.site<- g.covered.site[,c("probe","beta.Bcell","beta.Mono","beta.NKcell","beta.Tcell","beta.Exc_","beta.Inh_CGE","beta.Inh_MGE","beta.NonN_Astro","beta.NonN_Micro-Endo","beta.NonN_Oligo","GBM_malignant")]
+save.rownames <- rownames(nmf1.k5.replicas[[1]]$w)
+cell.types.w.small <- as.data.table(nmf1.k5.replicas[[1]]$w)
+cell.types.w.small$probe <- save.rownames
+profiles.n.w <- as.data.table(merge(g.covered.site, cell.types.w.small, by.x ="probe", by.y = "probe", all = FALSE))
+
+# Filter to shared features
+profiles.n.w.no.na <- profiles.n.w[complete.cases(profiles.n.w), ]
+
+profiles.to.cluster <- profiles.n.w.no.na[,c("beta.Bcell","beta.Mono","beta.NKcell", "beta.Tcell","beta.Exc_","beta.Inh_CGE","beta.Inh_MGE","beta.NonN_Astro",
+                                             "beta.NonN_Micro-Endo","beta.NonN_Oligo",
+                                             "GBM_malignant",
+                                             "V1","V2","V3","V4","V5")]
+
+heatmap.2(as.matrix(profiles.to.cluster), col=redgreen(75),
+          key=TRUE, symkey=FALSE, density.info="none",cexRow=1,cexCol=1,margins=c(12,8),trace="none",srtCol=90)
+
+```
+
+
+####### ANNOTATE CELL TYPES META PROGRAMS ################
+``` {r Correlate metaprofiles (w) with the scDNAme profiles}
+malignant.n.nonmalignant.profiles2 <- readRDS(file = paste0(Results.dir,"/r_objects/malignant.n.nonmalignant.profiles2.wBcompartments.wIslands.wMalignantOnly.rds"))
+
+# translate TCGA data to loci, so to match scDNAme profiles
+cpg.annotation <- readRDS(file = paste0(Datasets.dir,"//datasets/tcga2016/GBMLGG.methylation450.anno.rds"))
+cpg.annotation$chr <- as.factor(cpg.annotation$chr)
+cpg.annotation[order( cpg.annotation[,'chr'], cpg.annotation[,'pos'] ),]
+cpg.annotation <- tibble::rownames_to_column(cpg.annotation, "probe")
+g.covered.site <- as.data.table(merge(cpg.annotation, malignant.n.nonmalignant.profiles2, by.x =c ("chr", "pos"), by.y = c("Chromosome", "Start"), all = FALSE))
+
+# remove these profiles for now
+g.covered.site[,IDHmut_malignant:=NULL]
+g.covered.site[,macrophages:=NULL]
+g.covered.site[,normal:=NULL]
+
+# Merge profiles, w and annotation
+
+g.covered.site<- g.covered.site[,c("probe","beta.Bcell","beta.Mono","beta.NKcell","beta.Tcell","beta.Exc_","beta.Inh_CGE","beta.Inh_MGE","beta.NonN_Astro","beta.NonN_Micro-Endo","beta.NonN_Oligo","GBM_malignant")]
+save.rownames <- rownames(nmf2.best$w)
+cell.types.w.small <- as.data.table(nmf2.best$w)
+cell.types.w.small$probe <- save.rownames
+profiles.n.w <- as.data.table(merge(g.covered.site, cell.types.w.small, by.x ="probe", by.y = "probe", all = FALSE))
+
+saveRDS(profiles.n.w, "aggregated_sc.rds")
+write.csv(profiles.n.w,"aggregated_sc.csv", quote = F, sep = "\t")
+```
+
+``` {r Try naive clustering}
+
+
+# Filter to shared features
+profiles.n.w.no.na <- profiles.n.w[complete.cases(profiles.n.w), ]
+
+profiles.to.cluster <- profiles.n.w.no.na[,c("beta.Bcell","beta.Mono","beta.NKcell", "beta.Tcell","beta.Exc_","beta.Inh_CGE","beta.Inh_MGE","beta.NonN_Astro",
+                                             "beta.NonN_Micro-Endo","beta.NonN_Oligo",
+                                             "GBM_malignant",
+                                             "V1","V2","V3","V4","V5","V6")]
+
+heatmap.2(as.matrix(profiles.to.cluster), col=redgreen(75),
+          key=TRUE, symkey=FALSE, density.info="none",cexRow=1,cexCol=1,margins=c(12,8),trace="none",srtCol=90)
+
+# metaprofile 1/6 immune
+# metaprofile 2/6 neuron
+# metaprofile 3/6 glia
+# metaprofile 4-6/6 are malignant
+``` 
+
+``` {r Clustering with impute}
+profiles.n.w <- profiles.n.w[,c("beta.Bcell","beta.Mono","beta.NKcell", "beta.Tcell","beta.Exc_","beta.Inh_CGE","beta.Inh_MGE","beta.NonN_Astro",     
+                                             "beta.NonN_Micro-Endo","beta.NonN_Oligo",
+                                             "GBM_malignant",
+                                             "V1","V2","V3","V4","V5","V6")]
+x <- impute.knn(as.matrix(profiles.n.w))
+profiles.n.w <- as.data.table(x$data)
+heatmap.2(as.matrix(profiles.n.w), col=redgreen(75),
+          key=TRUE, symkey=FALSE, density.info="none",cexRow=1,cexCol=1,margins=c(12,8),trace="none",srtCol=90)
+```
+
+
+``` {R get deconvoluted results}
+#w.cell.states.meta.profiles.freeze.cell.types <- readRDS(file = paste0(results.dir,"Profiles/w.cell.states.meta.programs.full.K6.freeze.GBM.rds"))
+
+## Get GBM + control deconvolution
+load(paste0(resources.dir,"Bulk_cohorts/DKFZ/capper_glioma_betavalues.RData"))
+a <- read.table(paste0(resources.dir,"Bulk_cohorts/DKFZ/idat2name_capper_glioma.txt"))
+colnames(b) <- a$V1[match(colnames(b), a$V2)]
+remaining.capper <- b
+remaining.a <- a
+
+## load imputed b
+load(paste0(resources.dir,"Bulk_cohorts/DKFZ/cappergasp_betavalues.RData"))
+a <- read.table(paste0(resources.dir,"Bulk_cohorts/DKFZ/idat2name.txt"))
+colnames(b) <- a$V1[match(colnames(b), a$V2)]
+
+# Filter to only GBMs
+GBM.samples <- cbind(b[, !grepl("GBM", colnames(b))],remaining.capper[, colnames(remaining.capper)[grep("GBM", colnames(remaining.capper))]])
+
+meta.profiles.full <- readRDS(file = paste0("/Profiles/w.cell.states.meta.programs.full.K6.freeze.GBM.rds"))
+meta.profiles.full <- as.data.frame(meta.profiles.full)
+rownames(meta.profiles.full) <- meta.profiles.full$probe
+meta.profiles.full <- meta.profiles.full[,c("V1","V2","V3","V4","V5","V6")]
+
+nmf.cell.state.k6.full <- loop_hw(as.matrix(GBM.samples[rownames(meta.profiles.full),]), k = 6, w.init = as.matrix(meta.profiles.full),  w.to.preserve = c(1,2,3,4,5,6), verbose = TRUE)
+
+
+# Plot meta profiles
+meta.profiles.full <- readRDS(file = paste0("/Profiles/w.cell.states.meta.programs.full.K6.freeze.GBM.rds"))
+meta.profiles.full <- as.data.frame(meta.profiles.full)
+rownames(meta.profiles.full) <- meta.profiles.full$probe
+meta.profiles.full <- meta.profiles.full[,c("V1","V2","V3","V4","V5","V6")]
+j.profiles <- sort(names(sort(apply(meta.profiles.full, 1, sd), decreasing = TRUE)[1:10000]))
+x.profiles <- meta.profiles.full[j.profiles, ]
+x.profiles.hc1 <- hclust(dist(x.profiles))
+x.profiles.hc2 <- hclust(dist(t(x.profiles)))
+
+pdf(file=paste0(figures.dir,"Figure1/NMF_metaprofiles.pdf", width = 3, height = 3))
+heatmap.meth(as.matrix(x.profiles[x.profiles.hc1$order, ]), main=6, useRaster = FALSE)
+dev.off()
+
+# Plot input
+x.cell.states <- GBM.samples[j.profiles, ]
+dim(x.cell.states)
+x.cell.states.hc1 <- hclust(dist(x.cell.states))
+x.cell.states.hc2 <- hclust(dist(t(x.cell.states)))
+
+pdf(file=paste0(figures.dir,"Figure1/DKFZ_308_beta.pdf"),width = 7, height = 4.5)
+heatmap.meth(x.cell.states[x.cell.states.hc1$order, ], Colv=as.dendrogram(x.cell.states.hc2), main="input")
+dev.off()
+
+
+# translate TCGA data to loci, so to match scDNAme profiles
+cpg.annotation <- readRDS(file = paste0("/datasets/tcga2016/GBMLGG.methylation450.anno.rds"))
+cpg.annotation$chr <- as.factor(cpg.annotation$chr)
+cpg.annotation[order( cpg.annotation[,'chr'], cpg.annotation[,'pos'] ),]
+cpg.annotation <- tibble::rownames_to_column(cpg.annotation, "probe")
+
+GBM.samples <- tibble::rownames_to_column(as.data.frame(GBM.samples), "probe")
+GBM.samples <- merge(cpg.annotation[, c("probe","chr","pos")], GBM.samples, by.x = "probe", by.y = "probe") 
+GBM.samples$chr <- paste0("chr", GBM.samples$chr)
+
+  
+# before this part we mapped sc and saw that V4 is stem and V5 is diff (python code, Chaligne et al. classifier)
+K = 6
+nmf.cell.state.k6.full <- loop_hw(GBM.samples[rownames(nmf.cell.state.k6.full$w),], k = K, w.init = nmf.cell.state.k6.full$w,  w.to.preserve = c(1,2,3,4,5,6), verbose = TRUE)
+
+```
+
+``` {r DKFZ deconvolution landscape}
+# Get deconvoluted fractions
+DKFZ.deconvoluted <- read.table("/results/K6_NMF_DKFZ_deconvoluted.csv", header = TRUE)
+DKFZ.predicted.purity <- colSums(DKFZ.deconvoluted[c("V4","V5","V6"),])
+
+DKFZ.deconvoluted.original <- as.data.table(t(DKFZ.deconvoluted))
+DKFZ.deconvoluted.original$predicted_purity = DKFZ.predicted.purity
+DKFZ.deconvoluted.original$sample <- colnames(DKFZ.deconvoluted)
+
+# Find subgroups
+tumor.classes <- colnames(DKFZ.deconvoluted)
+tumor.classes <- unlist(lapply(gsub("RTK_I", "RTKI", tumor.classes), function(x) x))
+tumor.classes <- unlist(lapply(gsub("RTK_II", "RTKII", tumor.classes), function(x) x))
+tumor.classes <- unlist(lapply(strsplit(tumor.classes, "_"), function(x) x[2]))
+DKFZ.deconvoluted.original$DKFZ_class = tumor.classes
+
+
+DKFZ.deconvoluted.original$DKFZ_class = factor(DKFZ.deconvoluted.original$DKFZ_class, levels=c("INFLAM","REACT",'MES','RTKII','RTKI'))
+ggplot(DKFZ.deconvoluted.original[DKFZ.deconvoluted.original$DKFZ_class %in% c("INFLAM","REACT",'RTKI','RTKII','MES'),], aes(x=DKFZ_class, y=predicted_purity)) + geom_boxplot() + theme_minimal()+ labs(x="DNA Methylation class", y="predicted_purity", subtitle="DKFZ cohort, n = 308") + stat_summary(fun=mean, geom="point", shape=23, size=4) 
+ggsave(paste0("/figures/DKFZ_boxplot_predicted_purity.jpg"), bg = "white",
+         plot = last_plot(), # or an explicit ggplot object name,
+         width = 4, height = 3, 
+         units = "in", # other options c("in", "cm", "mm"), 
+         dpi = 300)  
+
+
+
+# Correlation to Capper purity
+Capper.Table2 <- read.table("/resources/Capper/Capper_et_alTable2.txt", sep = "\t")
+colnames(Capper.Table2) <- Capper.Table2[1,]
+Capper.Table2 <- Capper.Table2[-1,]
+
+DKFZ.deconvoluted.original$Capper_purity <- unlist(plyr::mapvalues(DKFZ.deconvoluted.original$sample, from=Capper.Table2$Case, to=Capper.Table2$`Estimated tumour purity according to TCGA / Ceccarelli et al. 2016`, warn_missing=F))
+DKFZ.deconvoluted.original$Capper_purity <- (as.numeric(sub("%", "", DKFZ.deconvoluted.original$Capper_purity)) / 100)
+
+library(ggpubr)
+corr.value <- cor(DKFZ.deconvoluted.original$predicted_purity,DKFZ.deconvoluted.original$Capper_purity, method = "pearson", use="complete.obs")
+ggplot(DKFZ.deconvoluted.original, aes(x=predicted_purity, y=Capper_purity)) + geom_point(color = "black")+ theme_minimal()+
+ylab("Classifier reported purity") + xlab("Deconvoluted predicted purity") + ggtitle(paste0("Purity of DKFZ GBM samples\ncorr = ",sprintf("%.2f", corr.value)))
+ggsave(paste0("/figures/Fig1/DKFZ_scatter_predicted_purity_vs_Capper_purity.pdf"), width = 6, height = 4)
+
+
+# Map to metadata
+melted.predicted.cell.types <- reshape2::melt(t(DKFZ.deconvoluted))
+colnames(melted.predicted.cell.types) <- c("sample","type","predicted")
+
+  
+# Find subgroups
+tumor.classes <- colnames(DKFZ.deconvoluted)
+tumor.classes <- unlist(lapply(gsub("RTK_I", "RTKI", tumor.classes), function(x) x))
+tumor.classes <- unlist(lapply(gsub("RTK_II", "RTKII", tumor.classes), function(x) x))
+tumor.classes <- unlist(lapply(strsplit(tumor.classes, "_"), function(x) x[2]))
+
+
+melted.predicted.cell.types$DKFZ_class <- tumor.classes
+
+# We translate to factor to keep the color scheme consistent
+color_table <- tibble(
+  cell_state = c("V1","V2","V3","V4","V5","V6"),
+  #Color = c("lightcyan3","mistyrose3","ivory2","cornflowerblue","goldenrod1","lightgoldenrod1")
+  #Color = c("navajowhite1","darkseagreen","burlywood2","darkgrey","darkgrey","darkgrey")
+  Color = c("navajowhite1","darkseagreen","burlywood2","skyblue1","khaki","indianred")
+  )
+melted.predicted.cell.types$type <- factor(melted.predicted.cell.types$type, levels = color_table$cell_state)
+melted.predicted.cell.types$DKFZ_class = factor(melted.predicted.cell.types$DKFZ_class, levels=c('RTKI','RTKII','MES','HEMI','Neuron','Glia','INFLAM','REACT'))
+
+ 
+ggplot(melted.predicted.cell.types, aes(fill=type, y=predicted, x=sample)) + 
+  geom_bar(position="stack", stat="identity") + theme_minimal() + scale_fill_manual(values = color_table$Color, drop = FALSE) + 
+theme(legend.position = "bottom", legend.box="vertical") + 
+theme(axis.text.x = element_text(angle = 90, hjust = 1)) +
+theme(axis.text.x=element_blank(),
+      axis.ticks.x=element_blank()) + facet_wrap(~DKFZ_class, scale="free")
+ggsave(paste0("/figures/Fig1/DKFZ_preds.pdf"), 
+       width = 7, height = 4.5)
+
+# Just the GBMS
+ggplot(melted.predicted.cell.types[melted.predicted.cell.types$DKFZ_class %in% c("RTKI","RTKII","MES"),], aes(fill=type, y=predicted, x=sample)) + 
+  geom_bar(position="stack", stat="identity") + theme_minimal() + scale_fill_manual(values = color_table$Color, drop = FALSE) + 
+theme(legend.position = "bottom", legend.box="vertical", legend.margin=margin()) + 
+theme(axis.text.x = element_text(angle = 90, hjust = 1)) +
+theme(axis.text.x=element_blank(),
+      axis.ticks.x=element_blank()) 
+ggsave(paste0("/figures/Fig1/DKFZ_GBMs_preds.pdf"), 
+       width = 7, height = 4.5)
+
+
+# All samples, ordered by classifier's preds
+
+melted.predicted.cell.types$predicted_purity <- as.numeric(as.character(unlist(plyr::mapvalues(melted.predicted.cell.types$sample, from=names(DKFZ.predicted.purity), to=DKFZ.predicted.purity,warn_missing=F))))
+
+ggplot(melted.predicted.cell.types, aes(fill=type, y=predicted, x= reorder(sample, predicted_purity))) + 
+  geom_bar(position="stack", stat="identity") + theme_minimal() + scale_fill_manual(values = color_table$Color, drop = FALSE) + 
+theme(legend.position = "bottom", legend.box="vertical", legend.margin=margin()) + 
+theme(axis.text.x = element_text(angle = 90, hjust = 1)) +
+theme(axis.text.x=element_blank(),
+      axis.ticks.x=element_blank()) 
+ggsave(paste0("/figures/Fig1/DKFZ_all_samples_preds_ordered_by_purity.pdf"), 
+       width = 7, height = 4.5)
+
+melted.predicted.cell.types$DKFZ_class = factor(melted.predicted.cell.types$DKFZ_class, levels=c('Neuron','Glia','HEMI','INFLAM','REACT','RTKI','RTKII','MES'))
+ggplot(melted.predicted.cell.types, aes(fill=type, y=predicted, x= reorder(sample, as.numeric(DKFZ_class)))) + 
+  geom_bar(position="stack", stat="identity") + theme_minimal() + scale_fill_manual(values = color_table$Color, drop = FALSE) + 
+theme(legend.position = "bottom", legend.box="vertical", legend.margin=margin()) + 
+theme(axis.text.x = element_text(angle = 90, hjust = 1)) +
+theme(axis.text.x=element_blank(),
+      axis.ticks.x=element_blank()) 
+ggsave(paste0("/figures/Fig1/DKFZ_all_samples_preds_ordered_by_DKFZ_class.pdf"), 
+       width = 7, height = 4.5)
+
+
+# Samples for the first round:
+load("/cappergasp_betavalues.RData")
+a <- read.table("/idat2name.txt")
+colnames(b) <- a$V1[match(colnames(b), a$V2)]
+melted.predicted.cell.types$DKFZ_class = factor(melted.predicted.cell.types$DKFZ_class, levels=c('Neuron','Glia','HEMI','INFLAM','REACT','RTKI','RTKII','MES'))
+ggplot(melted.predicted.cell.types[melted.predicted.cell.types$sample %in% colnames(b),], aes(fill=type, y=predicted, x= reorder(sample, as.numeric(DKFZ_class)))) + 
+    geom_bar(position="stack", stat="identity") + theme_minimal() + scale_fill_manual(values = color_table$Color, drop = FALSE) + 
+    theme(legend.position = "bottom", legend.box="vertical", legend.margin=margin()) + 
+    theme(axis.text.x = element_text(angle = 90, hjust = 1)) +
+    theme(axis.text.x=element_blank(),
+          axis.ticks.x=element_blank()) 
+ggsave(paste0("/figures/Fig1_supp/NMF_round1_samples.pdf"), 
+       width = 7, height = 4.5)
+
+
+# Samples for the second round:
+## load remaining imputed tumors
+load("capper_glioma_betavalues.RData")
+a <- read.table("idat2name_capper_glioma.txt")
+colnames(b) <- a$V1[match(colnames(b), a$V2)]
+GBM.samples <- b[, colnames(b)[grep("GBM", colnames(b))]] # Take only GBMs
+
+melted.predicted.cell.types$DKFZ_class = factor(melted.predicted.cell.types$DKFZ_class, levels=c('Neuron','Glia','HEMI','INFLAM','REACT','RTKI','RTKII','MES'))
+ggplot(melted.predicted.cell.types[melted.predicted.cell.types$sample %in% colnames(GBM.samples),], aes(fill=type, y=predicted, x= reorder(sample, as.numeric(DKFZ_class)))) + 
+    geom_bar(position="stack", stat="identity") + theme_minimal() + scale_fill_manual(values = color_table$Color, drop = FALSE) + 
+    theme(legend.position = "bottom", legend.box="vertical", legend.margin=margin()) + 
+    theme(axis.text.x = element_text(angle = 90, hjust = 1)) +
+    theme(axis.text.x=element_blank(),
+          axis.ticks.x=element_blank()) 
+       width = 7, height = 4.5)
+
+```
+

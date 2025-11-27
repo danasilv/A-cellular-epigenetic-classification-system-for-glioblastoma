@@ -1,0 +1,269 @@
+---
+title: "Figure3"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+options(max.print = 1000)
+options(stringsAsFactors = FALSE)
+options(scipen = 999)
+
+library("minfi")
+#library("impute")
+
+library(dplyr)
+library(Matrix)
+library(utils)
+library(useful)
+library(data.table)
+library(tools)
+library(gplots)
+library(ggplot2)
+library(corrplot)
+library(dplyr)
+library(tidyr)
+```
+```{r map directories}
+resources.dir <- "<your resource (public datasets) dir here>"
+results.dir <- "<your results dir here>"
+figures.dir <- "<your resource figures here>"
+```
+``` {r useful functions}
+# Normalizes list of states
+normalize.states.to.one <- function(predicted.states, profiles.to.normalize)
+{
+  for (state in profiles.to.normalize){
+    save.colnames<-colnames(predicted.states)
+    predicted.states <- cbind(predicted.states, predicted.states[, state] / rowSums(predicted.states[, profiles.to.normalize]))
+    colnames(predicted.states) <- c(save.colnames, paste0(state, "_normalized"))
+  }
+  return (predicted.states)
+}
+```
+
+``` {r  PRC2 targets methylation events correlated with predicted fractions}
+library(org.Hs.eg.db)
+## Get GBM + control deconvolution
+load("capper_glioma_betavalues.RData")
+a <- read.table("/idat2name_capper_glioma.txt")
+colnames(b) <- a$V1[match(colnames(b), a$V2)]
+remaining.capper <- b
+remaining.a <- a
+
+# Filter to only GBMs
+GBM.samples <- as.data.frame(remaining.capper[, colnames(remaining.capper)[grep("GBM", colnames(remaining.capper))]])
+GBM.samples.names <- colnames(GBM.samples)
+
+# translate loci to probe
+cpg.annotation <- fread(file = paste0("428799probes.annotations.txt"))
+cpg.annotation$chr <- gsub("^.{0,3}", "", cpg.annotation$chr)
+cpg.annotation$chr <- as.numeric(cpg.annotation$chr)
+setnames(cpg.annotation, "V1", "probe")
+GBM.samples$probe <- rownames(GBM.samples)
+GBM.samples <- as.data.table(merge(cpg.annotation, GBM.samples, by.x =c ("probe"), by.y = c("probe"), all = FALSE))
+
+GBM.samples$seqname <- paste0("chr",GBM.samples$chr)
+
+granges.GBM.samples <- makeGRangesFromDataFrame(GBM.samples,
+                         keep.extra.columns=TRUE,
+                         seqnames.field="seqname",
+                         start.field="pos",
+                         end.field = "pos")
+
+
+# Filter to promoters
+require(TxDb.Hsapiens.UCSC.hg19.knownGene)
+txdb <- TxDb.Hsapiens.UCSC.hg19.knownGene # just a shortcut
+genes <- genes(txdb)
+# Is this correct to use?
+# To ignore strand/transcription and assume the orientation of left to right use unstrand(),
+promoters <- promoters(unstrand(genes), upstream=2000, downstream=200)
+# retrieving CpGs that overlap a promoter region
+overlap.CpGs.promoters <- findOverlaps(granges.GBM.samples, promoters) 
+# retrieving CpGs that overlap a promoter region
+CpG.features.inpromoters <- cbind(as.data.table(granges.GBM.samples[queryHits(overlap.CpGs.promoters)]), as.data.table(promoters[subjectHits(overlap.CpGs.promoters)])[,c("gene_id")])
+gene_symbol <- AnnotationDbi::select(org.Hs.eg.db, (CpG.features.inpromoters$gene_id),"SYMBOL")
+CpG.features.inpromoters <- cbind(CpG.features.inpromoters,gene_symbol)
+keep <- c(GBM.samples.names,"SYMBOL")
+CpG.features.inpromoters <- unique(CpG.features.inpromoters[, ..keep])
+# Get mean methylation per promoter per sample
+DKFZ.mean.methylation.per.promoter <- CpG.features.inpromoters[ , lapply(.SD, mean) , by=c("SYMBOL")]
+
+
+# Mean PRC2 methylation per tumor
+PRC2.targets <- read.table("/Resources/Signatures/Pathways/msigdb/fromFede/BENPORATH_PRC2_TARGETS")$V1
+DKFZ.mean.methylation.per.promoter$PRC2_targets <- FALSE
+DKFZ.mean.methylation.per.promoter[SYMBOL %in% PRC2.targets, PRC2_targets := TRUE]
+DKFZ.mean.methylation.per.PRC2.targets <- DKFZ.mean.methylation.per.promoter[DKFZ.mean.methylation.per.promoter$PRC2_targets,]
+DKFZ.mean.methylation.per.PRC2.targets <- DKFZ.mean.methylation.per.PRC2.targets[, ..GBM.samples.names]
+DKFZ.mean.methylation.per.PRC2.targets <- colMeans(DKFZ.mean.methylation.per.PRC2.targets)
+
+
+# PRC2 targets predicts meta profile?
+DKFZ.predictions <- read.table("/Users/dsilverb/Dropbox/PostDoc/GliomaDeconv/results/K6_NMF_DKFZ_deconvoluted.csv", sep = " ", header = TRUE)
+DKFZ.predictions <- (normalize.states.to.one(t(DKFZ.predictions),c("V4","V5","V6")))
+DKFZ.predictions <- as.data.table(DKFZ.predictions[GBM.samples.names, ])
+DKFZ.predictions$sample <- GBM.samples.names
+DKFZ.predictions$mean_PRC2_targets_methylation <- DKFZ.mean.methylation.per.PRC2.targets[GBM.samples.names]
+
+library(ggplot2)
+library(ggpubr)
+ggplot(DKFZ.predictions, aes(x=V4_normalized, y=mean_PRC2_targets_methylation)) +
+  geom_point() + theme_minimal()+
+  labs(y = "mean_PRC2_targets_methylation")+ ggtitle(paste0("Correlation of meta profile and PRC2 targets methylation")) + stat_cor(method = "pearson")
+
+ggplot(DKFZ.predictions, aes(x=V5_normalized, y=mean_PRC2_targets_methylation)) +
+  geom_point() + theme_minimal()+
+  labs( y = "mean_PRC2_targets_methylation")+ ggtitle(paste0("Correlation of meta profile and PRC2 targets methylation")) + stat_cor(method = "pearson")
+
+ggplot(DKFZ.predictions, aes(x=V6_normalized, y=mean_PRC2_targets_methylation)) +
+  geom_point() + theme_minimal()+
+  labs( y = "mean_PRC2_targets_methylation")+ ggtitle(paste0("Correlation of meta profile and PRC2 targets methylation")) + stat_cor(method = "pearson")
+
+
+Ferrai.markers <- read.table("/resources/Ferrai/MarkerGenes.txt", sep = "\t", header = 1)
+Ferrai.markers.YesRNAPIIS5p.NoRNAPII.S7p.YesH3K27me3 <- (Ferrai.markers[(Ferrai.markers$day1_RNAPII.S5p == "yes") & (Ferrai.markers$day1_RNAPII.S7p == "no") & (Ferrai.markers$day1_H3K27me3 == "yes") &(Ferrai.markers$day3_RNAPII.S5p == "yes") & (Ferrai.markers$day3_RNAPII.S7p == "no") & (Ferrai.markers$day3_H3K27me3 == "yes") & (Ferrai.markers$day16_RNAPII.S5p == "yes") & (Ferrai.markers$day16_RNAPII.S7p == "no") & (Ferrai.markers$day16_H3K27me3 == "yes") & (Ferrai.markers$day30_RNAPII.S5p == "yes") & (Ferrai.markers$day30_RNAPII.S7p == "no") & (Ferrai.markers$day30_H3K27me3 == "yes") & (Ferrai.markers$ESC_RNAPII.S5p == "yes") & (Ferrai.markers$ESC_RNAPII.S7p == "no") & (Ferrai.markers$ESC_H3K27me3 == "yes"),])
+Ferrai.markers.YesRNAPIIS5p.NoRNAPII.S7p.YesH3K27me3 <- Ferrai.markers.YesRNAPIIS5p.NoRNAPII.S7p.YesH3K27me3[!is.na(Ferrai.markers.YesRNAPIIS5p.NoRNAPII.S7p.YesH3K27me3$clusterID),]
+Ferrai.markers.YesRNAPIIS5p.NoRNAPII.S7p.YesH3K27me3.Symbols <- unlist(lapply(Ferrai.markers.YesRNAPIIS5p.NoRNAPII.S7p.YesH3K27me3$geneSymbol, toupper))
+
+DKFZ.mean.methylation.per.promoter$Ferrai_targets <- FALSE
+DKFZ.mean.methylation.per.promoter[SYMBOL %in% Ferrai.markers.YesRNAPIIS5p.NoRNAPII.S7p.YesH3K27me3.Symbols, Ferrai_targets := TRUE]
+DKFZ.mean.methylation.per.Ferrai.targets <- DKFZ.mean.methylation.per.promoter[DKFZ.mean.methylation.per.promoter$Ferrai_targets,]
+DKFZ.mean.methylation.per.Ferrai.targets <- DKFZ.mean.methylation.per.Ferrai.targets[, ..GBM.samples.names]
+DKFZ.mean.methylation.per.Ferrai.targets <- colMeans(DKFZ.mean.methylation.per.Ferrai.targets)
+
+
+# Ferrai targets predicts meta profile?
+DKFZ.predictions <- read.table("/Users/dsilverb/Dropbox/PostDoc/GliomaDeconv/results/K6_NMF_DKFZ_deconvoluted.csv", sep = " ", header = TRUE)
+DKFZ.predictions <- (normalize.states.to.one(t(DKFZ.predictions),c("V4","V5","V6")))
+DKFZ.predictions <- as.data.table(DKFZ.predictions[GBM.samples.names, ])
+DKFZ.predictions$sample <- GBM.samples.names
+DKFZ.predictions$mean_Ferrai_targets_methylation <- DKFZ.mean.methylation.per.Ferrai.targets[GBM.samples.names]
+
+ggplot(DKFZ.predictions, aes(x=V4_normalized, y=mean_Ferrai_targets_methylation)) +
+  geom_point() + theme_minimal()+
+  labs( y = "mean_Ferrai_targets_methylation")+ ggtitle(paste0("Correlation of meta profile and Ferrai targets methylation")) + stat_cor(method = "pearson")
+
+ggplot(DKFZ.predictions, aes(x=V5_normalized, y=mean_Ferrai_targets_methylation)) +
+  geom_point() + theme_minimal()+
+  labs( y = "mean_Ferrai_targets_methylation")+ ggtitle(paste0("Correlation of meta profile and Ferrai targets methylation")) + stat_cor(method = "pearson")
+
+
+ggplot(DKFZ.predictions, aes(x=V6_normalized, y=mean_Ferrai_targets_methylation)) +
+  geom_point() + theme_minimal()+
+  labs( y = "mean_Ferrai_targets_methylation")+ ggtitle(paste0("Correlation of meta profile and Ferrai targets methylation")) + stat_cor(method = "pearson")
+
+
+DKFZ.mean.methylation.per.promoter$PRC2andFerrai_targets <- FALSE
+DKFZ.mean.methylation.per.promoter[SYMBOL %in% intersect(PRC2.targets,Ferrai.markers.YesRNAPIIS5p.NoRNAPII.S7p.YesH3K27me3.Symbols), PRC2andFerrai_targets := TRUE]
+DKFZ.mean.methylation.per.PRC2andFerrai.targets <- DKFZ.mean.methylation.per.promoter[DKFZ.mean.methylation.per.promoter$PRC2andFerrai_targets,]
+DKFZ.mean.methylation.per.PRC2andFerrai.targets <- DKFZ.mean.methylation.per.PRC2andFerrai.targets[, ..GBM.samples.names]
+DKFZ.mean.methylation.per.PRC2andFerrai.targets <- colMeans(DKFZ.mean.methylation.per.PRC2andFerrai.targets)
+
+
+# Ferrai targets predicts meta profile
+DKFZ.predictions <- read.table("/results/K6_NMF_DKFZ_deconvoluted.csv", sep = " ", header = TRUE)
+DKFZ.predictions <- (normalize.states.to.one(t(DKFZ.predictions),c("V4","V5","V6")))
+DKFZ.predictions <- as.data.table(DKFZ.predictions[GBM.samples.names, ])
+DKFZ.predictions$sample <- GBM.samples.names
+DKFZ.predictions$mean_PRC2andFerrai_targets_methylation <- DKFZ.mean.methylation.per.PRC2andFerrai.targets[GBM.samples.names]
+DKFZ.predictions$mean_Ferrai_targets_methylation <- DKFZ.mean.methylation.per.Ferrai.targets[GBM.samples.names]
+DKFZ.predictions$mean_PRC2_targets_methylation <- DKFZ.mean.methylation.per.PRC2.targets[GBM.samples.names]
+
+ggplot(DKFZ.predictions, aes(x=V4 - (V6 + V5), y=mean_PRC2_targets_methylation)) +
+  geom_point() + theme_minimal()+
+  labs( y = "mean_PRC2andFerrai_targets_methylation")+ ggtitle(paste0("Correlation of meta profile and Ferrai targets methylation")) + stat_cor(method = "pearson")
+
+ggplot(DKFZ.predictions, aes(x=V6_normalized - V5_normalized, y=mean_PRC2andFerrai_targets_methylation)) +
+  geom_point() + theme_minimal()+
+  labs( y = "mean_PRC2andFerrai_targets_methylation")+ ggtitle(paste0("Correlation of meta profile and Ferrai targets methylation")) + stat_cor(method = "pearson")
+
+DKFZ.predictions$malignant_max <- colnames(DKFZ.predictions[,c("V4","V5","V6")])[apply(DKFZ.predictions[,c("V4","V5","V6")],1,which.max)]
+
+ggplot(DKFZ.predictions[DKFZ.predictions$malignant_max != "V4",], aes(x=V6_normalized, y=mean_PRC2andFerrai_targets_methylation, color = V5)) +
+  geom_point() + theme_minimal()+
+  labs( y = "mean_PRC2andFerrai_targets_methylation")+ ggtitle(paste0("Correlation of meta profile and Ferrai targets methylation")) + stat_cor(method = "pearson")
+
+PRC2.targets.minus.Ferrai <- PRC2.targets[!(PRC2.targets %in% Ferrai.markers.YesRNAPIIS5p.NoRNAPII.S7p.YesH3K27me3.Symbols)]
+DKFZ.mean.methylation.per.promoter$PRC2minusFerrai_targets <- FALSE
+DKFZ.mean.methylation.per.promoter[SYMBOL %in% PRC2.targets.minus.Ferrai, PRC2minusFerrai_targets := TRUE]
+DKFZ.mean.methylation.per.PRC2minusFerrai.targets <- DKFZ.mean.methylation.per.promoter[DKFZ.mean.methylation.per.promoter$PRC2minusFerrai_targets,]
+DKFZ.mean.methylation.per.PRC2minusFerrai.targets <- DKFZ.mean.methylation.per.PRC2minusFerrai.targets[, ..GBM.samples.names]
+DKFZ.mean.methylation.per.PRC2minusFerrai.targets <- colMeans(DKFZ.mean.methylation.per.PRC2minusFerrai.targets)
+DKFZ.predictions$mean_PRC2minusFerrai_targets_methylation <- DKFZ.mean.methylation.per.PRC2minusFerrai.targets[GBM.samples.names]
+
+ggplot(DKFZ.predictions, aes(x=V4_normalized - (V6_normalized + V5_normalized), y=mean_PRC2minusFerrai_targets_methylation)) +
+  geom_point() + theme_minimal()+
+  labs( x = "Predicted differentiation (V4 - (V5 + V6))",y = "mean PRC2 targets methylation (excluding Ferrai)")+ ggtitle(paste0("")) + stat_cor(method = "pearson")
+ggsave("/figures/Fig3/scatter_PRC2minusFerrai_vs_predicteddiff.pdf", width = 4, height = 4)  
+
+
+ggplot(DKFZ.predictions, aes(x=V6_normalized - V5_normalized, y=mean_PRC2andFerrai_targets_methylation)) +
+  geom_point() + theme_minimal()+
+  labs( x = "V5 - V6",y = "mean PRC2 targets in Ferrai list methylation")+ ggtitle(paste0("")) + stat_cor(method = "pearson")
+ggsave("/figures/Fig3/scatter_FerraiinPRC2_vs_predictedV5mV6.pdf", width = 4, height = 4)  
+
+
+
+ggplot(DKFZ.predictions, aes(x=V6_normalized - V5_normalized, y=mean_Ferrai_targets_methylation)) +
+  geom_point() + theme_minimal()+
+  labs( x = "V6 - V5",y = "mean Ferrai genes methylation")+ ggtitle(paste0("")) + stat_cor(method = "pearson")
+ggsave("/figures/Fig2/scatter_Ferrai_vs_predictedV5mV6.pdf", width = 4, height = 4)  
+
+# Alternative view:
+ggplot(DKFZ.predictions, aes(x=V5_normalized - V6_normalized, y=mean_Ferrai_targets_methylation)) +
+  geom_point() + theme_minimal()+
+  labs( x = "V5 - V6",y = "mean Ferrai genes methylation")+ ggtitle(paste0("")) + stat_cor(method = "pearson")
+ggsave("/Users/dsilverb/Dropbox/PostDoc/GliomaDeconv/figures/Fig2/scatter_Ferrai_vs_predictedV6mV5.pdf", width = 4, height = 4)  
+
+
+ggplot(DKFZ.predictions, aes(x=(V6_normalized + V5_normalized) -  V4_normalized, y=mean_PRC2minusFerrai_targets_methylation)) +
+  geom_point() + theme_minimal()+
+  labs( x = "Predicted differentiation ((V5 + V6) - V4)",y = "mean PRC2 targets methylation (excluding Ferrai)")+ ggtitle(paste0("")) + stat_cor(method = "pearson")
+ggsave("/Users/dsilverb/Dropbox/PostDoc/GliomaDeconv/figures/Fig2/scatter_PRC2minusFerrai_vs_predicteddiff_going_from_stem.pdf", width = 4, height = 4) 
+
+# DMVs in programs (Xie et al. May 2013)
+DMVs <- read.table("/resources/Xie/DMV_NPC.txt", sep = "\t", header = 1)
+granges.DMVs <- makeGRangesFromDataFrame(DMVs,
+                         keep.extra.columns=TRUE,
+                         seqnames.field="chr",
+                         start.field="start",
+                         end.field = "end")
+overlap.samples.and.DMVs <- findOverlaps(granges.GBM.samples, granges.DMVs) 
+methylation.in.DMVs.per.patient <- as.data.table(granges.GBM.samples[queryHits(overlap.samples.and.DMVs)])
+DKFZ.predictions$mean_methylation_in_DMVs <- colMeans(methylation.in.DMVs.per.patient[, ..GBM.samples.names])
+
+ggplot(DKFZ.predictions, aes(x=(V6_normalized - V5_normalized), y=mean_methylation_in_DMVs)) +
+  geom_point() + theme_minimal()+
+  labs( x = "Difference between the two differentiation programs (V6 - V5)",y = "mean methylation in DMVs")+ ggtitle(paste0("")) + stat_cor(method = "pearson")
+ggsave("/figures/Fig2/scatter_DMVs_vs_V6minusV5.pdf", width = 4, height = 4) 
+
+
+DKFZ.mean.methylation.per.promoter$DMVs <- FALSE
+DKFZ.mean.methylation.per.promoter[SYMBOL %in% DMVs_gene_symbol$SYMBOL, DMVs := TRUE]
+DKFZ.mean.methylation.per.DMVs <- DKFZ.mean.methylation.per.promoter[DKFZ.mean.methylation.per.promoter$DMVs,]
+DKFZ.mean.methylation.per.DMVs <- DKFZ.mean.methylation.per.DMVs[, ..GBM.samples.names]
+DKFZ.mean.methylation.per.DMVs <- colMeans(DKFZ.mean.methylation.per.DMVs)
+DKFZ.predictions$mean_DMVs_methylation <- DKFZ.mean.methylation.per.DMVs[GBM.samples.names]
+ggplot(DKFZ.predictions, aes(x=V6_normalized - V5_normalized, y=mean_DMVs_methylation)) +
+  geom_point() + theme_minimal()+
+  labs( x = "V6 - V5",y = "mean DMVs genes methylation")+ ggtitle(paste0("")) + stat_cor(method = "pearson")
+ggsave("/Users/dsilverb/Dropbox/PostDoc/GliomaDeconv/figures/Fig2/scatter_DMVs_vs_predictedV5mV6.pdf", width = 4, height = 4)  
+
+DKFZ.mean.methylation.per.promoter$DMVs <- FALSE
+DKFZ.mean.methylation.per.promoter[SYMBOL %in% DMVs_promoters_gene_symbol$SYMBOL, DMVs := TRUE]
+DKFZ.mean.methylation.per.DMVs <- DKFZ.mean.methylation.per.promoter[DKFZ.mean.methylation.per.promoter$DMVs,]
+DKFZ.mean.methylation.per.DMVs <- DKFZ.mean.methylation.per.DMVs[, ..GBM.samples.names]
+DKFZ.mean.methylation.per.DMVs <- colMeans(DKFZ.mean.methylation.per.DMVs)
+DKFZ.predictions$mean_DMVs_methylation <- DKFZ.mean.methylation.per.DMVs[GBM.samples.names]
+ggplot(DKFZ.predictions, aes(x=V6_normalized - V5_normalized, y=mean_DMVs_methylation)) +
+  geom_point() + theme_minimal()+
+  labs( x = "V6 - V5",y = "mean DMVs methylation")+ ggtitle(paste0("")) + stat_cor(method = "pearson")
+ggsave("figures/Fig2/scatter_DMVs_promoters_vs_predictedV5mV6.pdf", width = 4, height = 4)  
+
+``` 
+
+
+
+

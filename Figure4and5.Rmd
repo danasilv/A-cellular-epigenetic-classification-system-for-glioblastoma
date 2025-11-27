@@ -1,0 +1,1005 @@
+---
+title: "Figure4and5"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+library(stringr)
+options(max.print = 1000)
+options(stringsAsFactors = FALSE)
+options(scipen = 999)
+library(data.table)
+library(useful)
+library(tibble)
+
+
+library(dplyr)
+library(Matrix)
+library(utils)
+library(useful)
+library(data.table)
+library(tools)
+library(gplots)
+library(ggplot2)
+library(corrplot)
+library(tibble)
+library(matrixStats)
+
+```
+
+```{r load resources}
+GBM.malignant.profiles.names <- c("V4","V5","V6") # V4 is stem-like V5 is diff2 and V6 is diff1
+IDHmut.malignant.profiles.names <- c()
+non.malignant.profiles.names <- c("immune","neuron","glia")
+profiles.names <- c(GBM.malignant.profiles.names, IDHmut.malignant.profiles.names, non.malignant.profiles.names)
+
+```
+
+``` {r format functions}
+
+format.TCGA.patient.names.to.short <- function(TCGA.patient.names){
+  # Adjust TCGA tumor name to map to meta data
+  TCGA.project <- unlist(lapply(strsplit(TCGA.patient.names, "-"), function(x) x[1]))
+  TCGA.TSS <- unlist(lapply(strsplit(TCGA.patient.names, "-"), function(x) x[2]))
+  TCGA.participant <- unlist(lapply(strsplit(TCGA.patient.names, "-"), function(x) x[3]))
+  TCGA.sample <- unlist(lapply(strsplit(TCGA.patient.names, "-"), function(x) x[4]))
+  TCGA.patient.names.short <- paste0(TCGA.project,"-",TCGA.TSS,"-",TCGA.participant)
+  return(TCGA.patient.names.short)
+}
+
+format.TCGA.patient.names.to.short3 <- function(TCGA.patient.names){
+  # Adjust TCGA tumor name to map to meta data
+  TCGA.project <- unlist(lapply(strsplit(TCGA.patient.names, "-"), function(x) x[1]))
+  TCGA.TSS <- unlist(lapply(strsplit(TCGA.patient.names, "-"), function(x) x[2]))
+  TCGA.participant <- unlist(lapply(strsplit(TCGA.patient.names, "-"), function(x) x[3]))
+  TCGA.sample <- unlist(lapply(strsplit(TCGA.patient.names, "-"), function(x) x[4]))
+  TCGA.patient.names.short <- paste0(TCGA.project,"-",TCGA.TSS,"-",TCGA.participant,"-",TCGA.sample)
+  return(TCGA.patient.names.short)
+}
+
+# Normalizes list of states
+normalize.states.to.one <- function(predicted.states, profiles.to.normalize)
+{
+  for (state in profiles.to.normalize){
+    save.colnames<-colnames(predicted.states)
+    predicted.states <- cbind(predicted.states, predicted.states[, state] / rowSums(predicted.states[, profiles.to.normalize]))
+    colnames(predicted.states) <- c(save.colnames, paste0(state, "_normalized"))
+  }
+  return (predicted.states)
+}
+```
+
+
+``` {r deconvolute TCGA with profiles}
+
+# Load profiles
+meta.profiles <- read.table("<insert input folder>/profiles/profiles_after_feature_selection_with_sc", sep = "\t")
+
+# Load beta values
+TCGA.beta<-as.data.frame(readRDS("<insert input folder>/datasets/tcga_689samples.05312023.beta.rds"))
+TCGA.beta <- as.data.frame(TCGA.beta)
+TCGA.beta <- tibble::rownames_to_column(TCGA.beta, "probe")
+#TCGA.beta = TCGA.beta[,colnames(TCGA.bulk.DNAme)]
+
+# Merge profile, samples and annotation
+TCGA.bulk <- as.data.table(merge(meta.profiles, TCGA.beta, by.x ="probe", by.y = "probe", all = FALSE))
+
+# remove genotyping probes, if they are in the data
+TCGA.bulk <- TCGA.bulk[grepl("^cg", TCGA.bulk$probe), ]  
+
+# Translate idat files to patients
+
+# Translate idat files to patients
+map.idat.to.TCGA.identifiers <- read.table("<insert input folder>/datasets/tcga_gbmlgg_689samples_pred.csv", sep = ",", header = 1)
+colnames(TCGA.bulk) <-unlist(plyr::mapvalues(colnames(TCGA.bulk), from=map.idat.to.TCGA.identifiers$IDAT, to=map.idat.to.TCGA.identifiers$TCGA.identifier, warn_missing=F))
+
+# Prepare input by matching meta profiles and patient DNAme
+profile.names <- c(non.malignant.profiles.names,GBM.malignant.profiles.names)
+profiles.n.patients.names <- c(names(TCGA.bulk)[grep("TCGA", names(TCGA.bulk))],profile.names)
+TCGA.bulk.no.na <- TCGA.bulk[complete.cases(TCGA.bulk[, ..profiles.n.patients.names]), ]
+cell.type.encoding.no.na <- TCGA.bulk.no.na[, ..profile.names]
+TCGA.patients <- TCGA.bulk.no.na[, grep("TCGA", names(TCGA.bulk.no.na)), with = FALSE]
+
+
+meta.profiles <- as.data.frame(cell.type.encoding.no.na)
+rownames(meta.profiles) <- TCGA.bulk.no.na$probe
+keep <- colnames(meta.profiles)[1:(length(colnames(meta.profiles)))]
+meta.profiles <- meta.profiles[,keep]
+
+TCGA.patients <- as.data.frame(TCGA.patients)
+rownames(TCGA.patients) <- TCGA.bulk.no.na$probe
+keep <- colnames(TCGA.patients)[1:(length(colnames(TCGA.patients)))]
+TCGA.patients <- TCGA.patients[,keep]
+
+library(EpiDISH)
+Estimates.rpc <-epidish(as.matrix(TCGA.patients), ref.m = as.matrix(meta.profiles), method = "RPC", maxit = 2000) 
+saveRDS(Estimates.rpc$estF, file = "<insert input folder>/results/TCGA_GBM_deconvoluted_filtered_features_profiles.rds")
+
+```
+  
+``` {r Load predictions for TCGA tumors deconvoluted with filtered profiles choose one option and comment the other}
+
+# # Deconvoluted w filtered profiles
+# Figure.path <- "Figure4_TCGA_more_than_20pPurity_deconvolute_w_filtered_to_sc_profiles"
+# PURITY.cutoff = 0.2
+# all_preds <- readRDS(file = "<insert input folder>/results/TCGA_GBM_deconvoluted_filtered_features_profiles.rds")
+
+# Deconvoluted w Full profiles
+Figure.path <- "Figure4_TCGA_more_than_20pOurity2"
+PURITY.cutoff = 0.2
+all_preds <- readRDS(file = "<insert input folder>/results/TCGA_GBM_deconvoluted_full_profiles.rds")
+
+
+# Merge with predictions
+all_preds2 <- read.table("<insert input folder>/results/predictions.csv",  sep = "\t")
+all_preds2_medium_purity = all_preds2[(all_preds2$IDH_status %in% c("WT","Mutant")) & (all_preds2$predicted_purity > PURITY.cutoff),]
+all_preds_GBMs <- all_preds2_medium_purity[(all_preds2_medium_purity$IDH_status =="WT"),]
+
+all_preds <- as.data.frame(all_preds)
+all_preds$TCGA.identifier <- rownames(all_preds)
+rownames(all_preds) <- NULL
+all_preds_GBMs <- merge(all_preds, all_preds_GBMs, by = "TCGA.identifier")
+all_preds_GBMs$predicted_purity <- rowSums(all_preds_GBMs[,GBM.malignant.profiles.names])
+
+# Group non GBMs subtypes under "other tumor"
+valid_values <- c("CONTR, INFLAM", "CONTR, REACT", "undetermined", "GBM, RTK II","GBM, RTK III", "GBM, MES", "GBM, RTK I","GBM, MYCN","GBM, MID")
+all_preds_GBMs$class_after_purify <- ifelse(all_preds_GBMs$max_after_purify == "CONTR, INFLAM", "Inflamed",
+                             ifelse(all_preds_GBMs$max_after_purify == "CONTR, REACT", "Reactive",
+                                    ifelse(all_preds_GBMs$max_after_purify %in% valid_values, all_preds_GBMs$max_after_purify, "non GBM")))
+all_preds_GBMs$class_original <- ifelse(all_preds_GBMs$max == "CONTR, INFLAM", "Inflamed",
+                             ifelse(all_preds_GBMs$max == "CONTR, REACT", "Reactive",
+                                    ifelse(all_preds_GBMs$max %in% valid_values, all_preds_GBMs$max, "non GBM")))
+
+TCGA.only.GBM.deconvoluted <- all_preds_GBMs
+TCGA.only.GBM.deconvoluted$predicted_differentiation = TCGA.only.GBM.deconvoluted$V4 - (TCGA.only.GBM.deconvoluted$V5 + TCGA.only.GBM.deconvoluted$V6)
+TCGA.only.GBM.deconvoluted$predicted_differentiation2 = TCGA.only.GBM.deconvoluted$V4 / (TCGA.only.GBM.deconvoluted$V5 + TCGA.only.GBM.deconvoluted$V6)
+
+# Add meta data from TCGA supp
+rownames(TCGA.only.GBM.deconvoluted) = TCGA.only.GBM.deconvoluted$TCGA.identifier
+TCGA.supp <- read.table("<insert input folder>/datasets/TCGA_classification.csv", sep = ",", header = 1)
+TCGA.only.GBM.deconvoluted$Survival_months <-as.numeric(unlist(plyr::mapvalues(format.TCGA.patient.names.to.short(rownames(TCGA.only.GBM.deconvoluted)), from=TCGA.supp$Case, to=TCGA.supp$Survival..months., warn_missing=F)))
+TCGA.only.GBM.deconvoluted$vital_status <-as.numeric(unlist(plyr::mapvalues(format.TCGA.patient.names.to.short(rownames(TCGA.only.GBM.deconvoluted)), from=TCGA.supp$Case, to=TCGA.supp$Vital.status..1.dead., warn_missing=F)))
+TCGA.only.GBM.deconvoluted$MGMT_promoter_status <-(unlist(plyr::mapvalues(format.TCGA.patient.names.to.short(rownames(TCGA.only.GBM.deconvoluted)), from=TCGA.supp$Case, to=TCGA.supp$MGMT.promoter.status, warn_missing=F)))
+
+# Filter according to the vials in category "unclass","gbm > 0.9, rtk1","gbm > 0.9, rtk2","gbm > 0.9, mes"
+d1 <- openxlsx::read.xlsx("<insert input folder>/datasets/Ceccarelli_reformat.vh240416.xlsx")
+d1 = d1[d1$category %in% c("unclass","gbm > 0.9, rtk1","gbm > 0.9, rtk2","gbm > 0.9, mes"),]
+TCGA.only.GBM.deconvoluted <- TCGA.only.GBM.deconvoluted[TCGA.only.GBM.deconvoluted$TCGA.identifier %in% d1$X22,]
+
+TCGA.only.GBM.deconvoluted$category <-(unlist(plyr::mapvalues(TCGA.only.GBM.deconvoluted$TCGA.identifier, from=d1$X22, to=d1$category, warn_missing=F)))
+TCGA.only.GBM.deconvoluted$gbm.max.score.pur <-as.numeric(unlist(plyr::mapvalues(TCGA.only.GBM.deconvoluted$TCGA.identifier, from=d1$X22, to=d1$gbm.max.score.pur, warn_missing=F)))
+
+TCGA.only.GBM.deconvoluted$GBM_score_after_purify = (TCGA.only.GBM.deconvoluted$GBM..MES.y + TCGA.only.GBM.deconvoluted$GBM..RTK.II.y + TCGA.only.GBM.deconvoluted$GBM..RTK.I.y)
+
+TCGA.only.GBM.deconvoluted$class_after_purify <- ifelse(TCGA.only.GBM.deconvoluted$GBM_score_after_purify >= 0.9, TCGA.only.GBM.deconvoluted$class_after_purify, "unclass")
+
+
+# reclassification summary
+summary_table <- table(TCGA.only.GBM.deconvoluted$category, TCGA.only.GBM.deconvoluted$class_after_purify)
+
+```
+
+``` {r plot triangles of compositions}
+
+custom_colors <- c("GBM, RTK I" = "blue", "GBM, RTK II" = "red", "GBM, MES" = "green", "GBM, RTK III" = "darkorchid", "non GBM" = "grey", "GBM, MID" = "ivory2", "GBM, MYCN" = "cornsilk2", "Inflamed" = "lavender", "unclass" ="lightgrey")
+
+plot<-ggplot(data = TCGA.only.GBM.deconvoluted, aes(x = immune, y = predicted_differentiation, color = class_original)) +
+  geom_point(size = 4) + theme_minimal() +
+  labs(x = "Immune", y = "Predicted Differentiation", title = "TCGA GBMs compositions") +
+  theme(text = element_text(size = 14)) +
+  scale_color_manual(values = custom_colors)
+print(plot)
+ggsave("<insert destination>/composition_triangle_original_class.pdf"), plot, width = 8, height = 6, dpi = 300)
+
+
+plot<-ggplot(data = TCGA.only.GBM.deconvoluted, aes(x = immune, y = predicted_differentiation, color = class_after_purify)) +
+  geom_point(size = 4) + theme_minimal() +
+  labs(x = "Immune", y = "Predicted Differentiation", title = "TCGA GBMs compositions") +
+  theme(text = element_text(size = 14)) +
+  scale_color_manual(values = custom_colors)
+print(plot)
+ggsave("<insert destination>/composition_triangle_after_purification.pdf"), plot, width = 8, height = 6, dpi = 300)
+
+
+# Plot differentiation as stem/differentiation
+# 
+# 
+# ggplot(data = TCGA.only.GBM.deconvoluted, aes(x = immune, y = predicted_differentiation2, color = class_after_purify)) +
+#   geom_point() + theme_minimal() +
+#   labs(x = "Immune", y = "Predicted Differentiation", title = "TCGA GBMs compositions")
+
+plot<-ggplot(data = TCGA.only.GBM.deconvoluted, aes(x = immune, y = predicted_differentiation, color = class_after_purify)) +
+  geom_point(data = subset(TCGA.only.GBM.deconvoluted, category == "gbm > 0.9, mes"),
+             aes(x = immune, y = predicted_differentiation), 
+             size = 6, color = "green") +
+    geom_point(data = subset(TCGA.only.GBM.deconvoluted, category == "unclass"),
+             aes(x = immune, y = predicted_differentiation), 
+             size = 6, color = "grey") +
+  geom_point(size = 4) + theme_minimal() +
+  labs(x = "Immune", y = "Predicted Differentiation", title = "TCGA GBMs compositions") +
+  theme(text = element_text(size = 14)) +
+  scale_color_manual(values = custom_colors)
+print(plot)
+ggsave("<insert destination>/composition_triangle_after_purification_with_circles_around_MES.pdf"), plot, width = 8, height = 6, dpi = 300)
+
+# P value for paper
+a <- subset(TCGA.only.GBM.deconvoluted, class_after_purify == "GBM, RTK I")
+b <- subset(TCGA.only.GBM.deconvoluted, class_after_purify == "GBM, RTK II")
+ks.pval <- ks.test(a$predicted_differentiation, b$predicted_differentiation,alternative ="less") 
+
+
+
+plot<-ggplot(data = TCGA.only.GBM.deconvoluted, aes(x = immune, y = predicted_differentiation, color = class_after_purify)) +
+  geom_point(data = subset(subset(TCGA.only.GBM.deconvoluted, category == "gbm > 0.9, rtk2"),class_after_purify == "GBM, RTK I"),
+             aes(x = immune, y = predicted_differentiation), 
+             size = 6, color = "green") +
+    geom_point(data = subset(TCGA.only.GBM.deconvoluted, category == "unclass"),
+             aes(x = immune, y = predicted_differentiation), 
+             size = 6, color = "grey") +
+  geom_point(size = 4) + theme_minimal() +
+  labs(x = "Immune", y = "Predicted Differentiation", title = "TCGA GBMs compositions") +
+  theme(text = element_text(size = 14)) +
+  scale_color_manual(values = custom_colors)
+print(plot)
+
+```
+
+``` {r statistics}
+
+# originally unclassifable now classified
+table(TCGA.only.GBM.deconvoluted[(TCGA.only.GBM.deconvoluted$category == "unclass") & (TCGA.only.GBM.deconvoluted$class_after_purify != "unclass"),]$class_after_purify)
+
+# original MES redistribution
+table(TCGA.only.GBM.deconvoluted[(TCGA.only.GBM.deconvoluted$category == "gbm > 0.9, mes") & (TCGA.only.GBM.deconvoluted$class_after_purify != "unclass"),]$class_after_purify)
+
+# tumors changing from RTK II 
+table(TCGA.only.GBM.deconvoluted[(TCGA.only.GBM.deconvoluted$category ==  "gbm > 0.9, rtk2") & (TCGA.only.GBM.deconvoluted$class_after_purify != "unclass"),]$class_after_purify)
+
+# tumors changing from RTK I
+table(TCGA.only.GBM.deconvoluted[(TCGA.only.GBM.deconvoluted$category ==  "gbm > 0.9, rtk1") & (TCGA.only.GBM.deconvoluted$class_after_purify != "unclass"),]$class_after_purify)
+``` 
+          
+``` {r CNV}
+GBM.CNV <- openxlsx::read.xlsx("<insert input folder>/datasets/data_cna.short.dcast.vh240424.xlsx")
+```
+
+``` {r survival plots per differentiation ratio}
+library(survival)
+library(survminer)
+
+# Filter to RTKI, RTK II, MES with survival info
+all.samples.w.survival.info <- TCGA.only.GBM.deconvoluted[!is.na(TCGA.only.GBM.deconvoluted$Survival_months),]
+#all.samples.w.survival.info <- all.samples.w.survival.info[all.samples.w.survival.info$class_original %in% c("GBM, MES","GBM, RTK I","GBM, RTK II"),]
+all.samples.w.survival.info$more_stem = all.samples.w.survival.info$predicted_differentiation > 0
+
+
+TCGA.only.GBM.deconvoluted.original <- all.samples.w.survival.info[(all.samples.w.survival.info$category != "unclass"),]
+TCGA.only.GBM.deconvoluted.reclassification <- all.samples.w.survival.info[(all.samples.w.survival.info$class_after_purify != "unclass"),]
+
+
+# Calc survival per original DKFZ class
+surv_object <- Surv(time = TCGA.only.GBM.deconvoluted.original$Survival_months, event = TCGA.only.GBM.deconvoluted.original$vital_status)
+fit2 <- survfit(surv_object ~ class_original, data = TCGA.only.GBM.deconvoluted.original)
+ggsurvplot(fit2, data = TCGA.only.GBM.deconvoluted.original, pval = TRUE, ggtheme = theme_minimal(), palette = c("green","blue","red"))
+ggsave("<inser destination>/survival_original_class.pdf", width = 5, height = 4)
+
+
+
+# Calc survival per DKFZ class after in silico purification
+surv_object <- Surv(time = TCGA.only.GBM.deconvoluted.reclassification$Survival_months, event = TCGA.only.GBM.deconvoluted.reclassification$vital_status)
+fit2 <- survfit(surv_object ~ more_stem, data = TCGA.only.GBM.deconvoluted.reclassification)
+ggsurvplot(fit2, data = TCGA.only.GBM.deconvoluted.reclassification, pval = TRUE, ggtheme = theme_minimal())
+ggsave("<inser destination>/survival_class_after_purification_diffratio.pdf", width = 5, height = 4)
+
+
+# Calc survival per DKFZ class after in silico purification, only for MES tumors
+all.samples.w.survival.info.MEStumors <- TCGA.only.GBM.deconvoluted.reclassification[TCGA.only.GBM.deconvoluted.reclassification$class_original %in% c("GBM, MES"),]
+surv_object <- Surv(time = all.samples.w.survival.info.MEStumors$Survival_months, event = all.samples.w.survival.info.MEStumors$vital_status)
+fit2 <- survfit(surv_object ~ more_stem, data = all.samples.w.survival.info.MEStumors)
+ggsurvplot(fit2, data = all.samples.w.survival.info.MEStumors, pval = TRUE, ggtheme = theme_minimal(), palette = c("blue","red","green"))
+ggsave("<inser destination>/survival_of_MES_after_purification_diffratio.pdf", width = 5, height = 4)
+
+
+```
+
+``` {r survival plots per class}
+library(survival)
+library(survminer)
+
+
+# Filter to RTKI, RTK II, MES with survival info
+all.samples.w.survival.info <- TCGA.only.GBM.deconvoluted[!is.na(TCGA.only.GBM.deconvoluted$Survival_months),]
+#all.samples.w.survival.info <- all.samples.w.survival.info[all.samples.w.survival.info$class_original %in% c("GBM, MES","GBM, RTK I","GBM, RTK II"),]
+
+
+TCGA.only.GBM.deconvoluted.original <- all.samples.w.survival.info[(all.samples.w.survival.info$category != "unclass"),]
+TCGA.only.GBM.deconvoluted.reclassification <- all.samples.w.survival.info[(all.samples.w.survival.info$class_after_purify != "unclass"),]
+
+
+# Calc survival per original DKFZ class
+surv_object <- Surv(time = TCGA.only.GBM.deconvoluted.original$Survival_months, event = TCGA.only.GBM.deconvoluted.original$vital_status)
+fit2 <- survfit(surv_object ~ class_original, data = TCGA.only.GBM.deconvoluted.original)
+ggsurvplot(fit2, data = TCGA.only.GBM.deconvoluted.original, pval = TRUE, ggtheme = theme_minimal(), palette = c("green","blue","red"))
+ggsave("<insert destination>/survival_original_class.pdf", width = 5, height = 4)
+
+
+# Calc survival per DKFZ class after in silico purification
+surv_object <- Surv(time = TCGA.only.GBM.deconvoluted.reclassification$Survival_months, event = TCGA.only.GBM.deconvoluted.reclassification$vital_status)
+fit2 <- survfit(surv_object ~ class_after_purify, data = TCGA.only.GBM.deconvoluted.reclassification)
+ggsurvplot(fit2, data = TCGA.only.GBM.deconvoluted.reclassification, pval = TRUE, ggtheme = theme_minimal(), palette = c("blue","red","green"))
+ggsave("<inser destination>/survival_class_after_purification.pdf", width = 5, height = 4)
+
+
+# Calc survival per DKFZ class after in silico purification, only for MES tumors
+all.samples.w.survival.info.MEStumors <- TCGA.only.GBM.deconvoluted.reclassification[TCGA.only.GBM.deconvoluted.reclassification$class_original %in% c("GBM, MES"),]
+surv_object <- Surv(time = all.samples.w.survival.info.MEStumors$Survival_months, event = all.samples.w.survival.info.MEStumors$vital_status)
+fit2 <- survfit(surv_object ~ class_after_purify, data = all.samples.w.survival.info.MEStumors)
+ggsurvplot(fit2, data = all.samples.w.survival.info.MEStumors, pval = TRUE, ggtheme = theme_minimal(), palette = c("blue","red","green"))
+ggsave("<inser destination>/survival_of_MES_after_purification.pdf", width = 5, height = 4)
+
+
+# Calc survival per original DKFZ class, but only RTK I and RTK II
+all.samples.w.survival.info.NoMEStumors <- TCGA.only.GBM.deconvoluted.original[TCGA.only.GBM.deconvoluted.original$class_original %in% c("GBM, RTK I","GBM, RTK II"),]
+surv_object <- Surv(time = all.samples.w.survival.info.NoMEStumors$Survival_months, event = all.samples.w.survival.info.NoMEStumors$vital_status)
+fit2 <- survfit(surv_object ~ class_original, data = all.samples.w.survival.info.NoMEStumors)
+ggsurvplot(fit2, data = all.samples.w.survival.info.NoMEStumors, pval = TRUE, ggtheme = theme_minimal(), palette = c("blue","red"))
+ggsave("<inser destination>/survival_original_class_RTKonly.pdf", width = 5, height = 4)
+
+
+``` 
+
+``` {r survival plots per class, separate to MGMT status}
+library(survival)
+library(survminer)
+
+
+
+# Filter to RTKI, RTK II, MES with survival info
+all.samples.w.survival.info <- TCGA.only.GBM.deconvoluted[!is.na(TCGA.only.GBM.deconvoluted$Survival_months),]
+all.samples.w.survival.info <- all.samples.w.survival.info[(!is.na(all.samples.w.survival.info$MGMT_promoter_status)) & (all.samples.w.survival.info$MGMT_promoter_status == "Unmethylated"),]
+
+
+TCGA.only.GBM.deconvoluted.original <- all.samples.w.survival.info[(all.samples.w.survival.info$category != "unclass"),]
+TCGA.only.GBM.deconvoluted.reclassification <- all.samples.w.survival.info[(all.samples.w.survival.info$class_after_purify != "unclass"),]
+
+# Calc survival per original DKFZ class
+surv_object <- Surv(time = TCGA.only.GBM.deconvoluted.original$Survival_months, event = TCGA.only.GBM.deconvoluted.original$vital_status)
+fit2 <- survfit(surv_object ~ class_original, data = TCGA.only.GBM.deconvoluted.original)
+ggsurvplot(fit2, data = TCGA.only.GBM.deconvoluted.original, pval = TRUE, ggtheme = theme_minimal(), palette = c("green","blue","red"))
+ggsave("<inser destination>/survival_original_class_MGMTUnmethylated.pdf", width = 5, height = 4)
+
+
+# Calc survival per DKFZ class after in silico purification
+surv_object <- Surv(time = TCGA.only.GBM.deconvoluted.reclassification$Survival_months, event = TCGA.only.GBM.deconvoluted.reclassification$vital_status)
+fit2 <- survfit(surv_object ~ class_after_purify, data = TCGA.only.GBM.deconvoluted.reclassification)
+ggsurvplot(fit2, data = TCGA.only.GBM.deconvoluted.reclassification, pval = TRUE, ggtheme = theme_minimal(), palette = c("blue","red","green"))
+ggsave("<inser destination>/survival_class_after_purification_MGMTUnmethylated.pdf", width = 5, height = 4)
+
+
+# Calc survival per DKFZ class after in silico purification, only for MES tumors
+all.samples.w.survival.info.MEStumors <- TCGA.only.GBM.deconvoluted.reclassification[TCGA.only.GBM.deconvoluted.reclassification$class_original %in% c("GBM, MES"),]
+surv_object <- Surv(time = all.samples.w.survival.info.MEStumors$Survival_months, event = all.samples.w.survival.info.MEStumors$vital_status)
+fit2 <- survfit(surv_object ~ class_after_purify, data = all.samples.w.survival.info.MEStumors)
+ggsurvplot(fit2, data = all.samples.w.survival.info.MEStumors, pval = TRUE, ggtheme = theme_minimal(), palette = c("blue","red","green"))
+ggsave("<inser destination>/survival_of_MES_after_purification_MGMTUnmethylated.pdf", width = 5, height = 4)
+
+
+# Calc survival per original DKFZ class, but only RTK I and RTK II
+all.samples.w.survival.info.NoMEStumors <- TCGA.only.GBM.deconvoluted.original[TCGA.only.GBM.deconvoluted.original$class_original %in% c("GBM, RTK I","GBM, RTK II"),]
+surv_object <- Surv(time = all.samples.w.survival.info.NoMEStumors$Survival_months, event = all.samples.w.survival.info.NoMEStumors$vital_status)
+fit2 <- survfit(surv_object ~ class_original, data = all.samples.w.survival.info.NoMEStumors)
+ggsurvplot(fit2, data = all.samples.w.survival.info.NoMEStumors, pval = TRUE, ggtheme = theme_minimal(), palette = c("blue","red"))
+ggsave("<inser destination>/survival_original_class_RTKonly_MGMTUnmethylated.pdf", width = 5, height = 4)
+
+
+``` 
+
+``` {r survival plots per class, separate to MGMT status}
+library(survival)
+library(survminer)
+
+
+# Filter to RTKI, RTK II, MES with survival info
+all.samples.w.survival.info <- TCGA.only.GBM.deconvoluted[!is.na(TCGA.only.GBM.deconvoluted$Survival_months),]
+all.samples.w.survival.info <- all.samples.w.survival.info[(!is.na(all.samples.w.survival.info$MGMT_promoter_status)) & (all.samples.w.survival.info$MGMT_promoter_status == "Methylated") ,]
+TCGA.only.GBM.deconvoluted.original <- all.samples.w.survival.info[(all.samples.w.survival.info$category != "unclass"),]
+TCGA.only.GBM.deconvoluted.reclassification <- all.samples.w.survival.info[(all.samples.w.survival.info$class_after_purify != "unclass"),]
+
+# Calc survival per original DKFZ class
+surv_object <- Surv(time = TCGA.only.GBM.deconvoluted.original$Survival_months, event = TCGA.only.GBM.deconvoluted.original$vital_status)
+fit2 <- survfit(surv_object ~ class_original, data = TCGA.only.GBM.deconvoluted.original)
+ggsurvplot(fit2, data = TCGA.only.GBM.deconvoluted.original, pval = TRUE, ggtheme = theme_minimal(), palette = c("green","blue","red"))
+ggsave("<inser destination>/survival_original_class_MGMTmethylated.pdf", width = 5, height = 4)
+
+
+# Calc survival per DKFZ class after in silico purification
+surv_object <- Surv(time = TCGA.only.GBM.deconvoluted.reclassification$Survival_months, event = TCGA.only.GBM.deconvoluted.reclassification$vital_status)
+fit2 <- survfit(surv_object ~ class_after_purify, data = TCGA.only.GBM.deconvoluted.reclassification)
+ggsurvplot(fit2, data = TCGA.only.GBM.deconvoluted.reclassification, pval = TRUE, ggtheme = theme_minimal(), palette = c("blue","red","green"))
+ggsave("<inser destination>/survival_class_after_purification_MGMTmethylated.pdf", width = 5, height = 4)
+
+
+# Calc survival per DKFZ class after in silico purification, only for MES tumors
+all.samples.w.survival.info.MEStumors <- TCGA.only.GBM.deconvoluted.reclassification[TCGA.only.GBM.deconvoluted.reclassification$class_original %in% c("GBM, MES"),]
+surv_object <- Surv(time = all.samples.w.survival.info.MEStumors$Survival_months, event = all.samples.w.survival.info.MEStumors$vital_status)
+fit2 <- survfit(surv_object ~ class_after_purify, data = all.samples.w.survival.info.MEStumors)
+ggsurvplot(fit2, data = all.samples.w.survival.info.MEStumors, pval = TRUE, ggtheme = theme_minimal(), palette = c("blue","red","green"))
+ggsave("<inser destination>/survival_of_MES_after_purification_MGMTmethylated.pdf", width = 5, height = 4)
+
+
+# Calc survival per original DKFZ class, but only RTK I and RTK II
+all.samples.w.survival.info.NoMEStumors <- TCGA.only.GBM.deconvoluted.original[TCGA.only.GBM.deconvoluted.original$class_original %in% c("GBM, RTK I","GBM, RTK II"),]
+surv_object <- Surv(time = all.samples.w.survival.info.NoMEStumors$Survival_months, event = all.samples.w.survival.info.NoMEStumors$vital_status)
+fit2 <- survfit(surv_object ~ class_original, data = all.samples.w.survival.info.NoMEStumors)
+ggsurvplot(fit2, data = all.samples.w.survival.info.NoMEStumors, pval = TRUE, ggtheme = theme_minimal(), palette = c("blue","red"))
+ggsave("<inser destination>/survival_original_class_RTKonly_MGMTmethylated.pdf", width = 5, height = 4)
+
+
+``` 
+
+``` {r CNV amplification}
+predicted.cell.types <- TCGA.only.GBM.deconvoluted
+#TCGA.GBM.deconvoluted[TCGA.only.GBM.deconvoluted$class_original %in% c("GBM, MES","GBM, RTK I","GBM, RTK II"),]
+predicted.cell.types<-normalize.states.to.one(predicted.cell.types, GBM.malignant.profiles.names)
+
+predicted.cell.types$stem_like = predicted.cell.types$V4_normalized
+predicted.cell.types$diff = predicted.cell.types$V5_normalized + predicted.cell.types$V6_normalized
+
+# De novo CNV detection
+GBM_CNV <- fread("<insert input folder>/datasets/data_cna.txt")
+GBM_CNV <- as.data.frame(GBM_CNV)
+GBM_CNV <- t(GBM_CNV)
+colnames(GBM_CNV) <- GBM_CNV["Hugo_Symbol",]
+GBM_CNV <- GBM_CNV[-1,]
+predicted.cell.types2 <- as.data.frame(predicted.cell.types)
+predicted.cell.types2$TCGA.IDAT  <- format.TCGA.patient.names.to.short(rownames(predicted.cell.types2))
+GBM_CNV <- as.data.frame(GBM_CNV)
+GBM_CNV$TCGA.IDAT <- (rownames(GBM_CNV))
+
+predictions.and.CNV <-merge(predicted.cell.types2,GBM_CNV,by='TCGA.IDAT',all=FALSE)
+
+meta.profiles <- c("stem_like","diff")
+significant.CNV <- matrix(ncol=length(colnames(GBM_CNV)), nrow=length(meta.profiles))
+rownames(significant.CNV) <- meta.profiles
+colnames(significant.CNV) <- colnames(GBM_CNV)
+for(meta.profile.name in meta.profiles){
+  for (gene.name in colnames(GBM_CNV))
+  {
+    no.CNV.group <- predictions.and.CNV[predictions.and.CNV[, gene.name] == " 0",meta.profile.name]
+    high.CNV.group <- predictions.and.CNV[predictions.and.CNV[, gene.name] == " 2",meta.profile.name]
+    if ((length(no.CNV.group)>4) & (length(high.CNV.group) > 4)){
+      ks.pval <- ks.test(no.CNV.group, high.CNV.group,alternative ="greater") 
+      significant.CNV[meta.profile.name,gene.name] <- ks.pval$p.value
+    }
+    else
+    {
+      significant.CNV[meta.profile.name,gene.name] <- 1
+    }
+  }
+}
+
+
+
+print.mvp.genes<-c()
+for(meta.profile.name in meta.profiles){
+  a = names(sort(significant.CNV[meta.profile.name,], decreasing = TRUE)[1:20])
+  print.mvp.genes <- c(print.mvp.genes,a)
+}
+write.table(significant.CNV[,unique(print.mvp.genes)], file = "<insert destination>/CNV_corr_with_deconvolution.csv", quote = FALSE, sep = "\t")
+
+
+
+# Map CNV to a genomic region for plotting
+library(Homo.sapiens)
+g <- genes(Homo.sapiens, columns="SYMBOL")
+g<-as.data.frame(g)
+g$middle <- (g$start + g$end) / 2
+
+deconvoluted_DNAme_fraction <- rownames(significant.CNV)
+significant.CNV <- as.data.table(significant.CNV)
+significant.CNV$deconvoluted_DNAme_fraction<-deconvoluted_DNAme_fraction
+significant.CNV.long <- melt(setDT(significant.CNV), id.vars = "deconvoluted_DNAme_fraction", variable.name = "Gene")
+g<- as.data.table(g)
+g$SYMBOL <- as.factor(unlist((g$SYMBOL)))
+significant.CNV.long <- merge(significant.CNV.long, g, by.x = "Gene", by.y = "SYMBOL")
+
+CNV.for.manhattan.plot <- significant.CNV.long[,c('Gene','seqnames','middle','value','deconvoluted_DNAme_fraction')]
+CNV.for.manhattan.plot$seqnames <- gsub("^.{0,3}", "", CNV.for.manhattan.plot$seqnames)
+CNV.for.manhattan.plot <- CNV.for.manhattan.plot[CNV.for.manhattan.plot$seqnames %in% c("1","2","3","4","5","6","7","8","9","10","11","12","13","14","15","16","17","18","19","20","21","22"),]
+CNV.for.manhattan.plot$seqnames <- as.numeric((CNV.for.manhattan.plot$seqnames))
+
+write.csv("<insert destination>/significant_CNV.csv")
+
+library(forcats)
+plot_manhplot <- function(state.name){
+  
+gwas_data <- CNV.for.manhattan.plot[CNV.for.manhattan.plot$deconvoluted_DNAme_fraction == state.name,c('Gene','seqnames','middle','value')]
+colnames(gwas_data) <- c("Gene","chr","bp","pval")
+data_cum <- gwas_data %>% 
+  group_by(chr) %>% 
+  summarise(max_bp = max(bp)) %>% 
+  mutate(bp_add = lag(cumsum(max_bp), default = 0)) %>% 
+  dplyr::select(chr, bp_add)
+
+gwas_data <- gwas_data %>% 
+  inner_join(data_cum, by = "chr") %>% 
+  mutate(bp_cum = bp + bp_add)
+
+axis_set <- gwas_data %>% 
+  group_by(chr) %>% 
+  summarize(center = mean(bp_cum))
+
+ylim <- gwas_data %>% 
+  filter(pval == min(pval)) %>% 
+  mutate(ylim = abs(floor(log10(pval))) + 2) %>% 
+  pull(ylim)
+
+sig <- 5e-8
+
+
+ggplot(gwas_data, aes(x = bp_cum, y = pval)) 
+
+manhplot <- ggplot(gwas_data, aes(x = bp_cum, y = -log10(pval), 
+                                  color = as_factor(chr))) +
+  geom_hline(yintercept = -log10(sig), color = "grey40", linetype = "dashed") + 
+  geom_line(alpha = 0.75) +
+  scale_x_continuous(label = axis_set$chr, breaks = axis_set$center) +
+  scale_y_continuous(expand = c(0, 0), limits = c(0, 4.5)) +
+  scale_color_manual(values = rep(c("#276FBF", "#183059"), unique(length(axis_set$chr)))) +
+  scale_size_continuous(range = c(0.5, 3)) +
+  labs(x = NULL, 
+       y = expression(-log[10](p))) +  # Use expression for the axis title
+  theme_minimal() +
+  theme( 
+    legend.position = "none",
+    panel.grid.major.x = element_blank(),
+    panel.grid.minor.x = element_blank(),
+    axis.title.y = element_text(size = 14),  # Adjust the size as needed
+    axis.text.x = element_text(angle = 90, size = 12, vjust = 0.5)
+  )
+  ggsave("<insert destination>/manhattan_plot_",state.name,".pdf", manhplot, width = 5.5, height = 2.5, dpi = 300)
+
+
+}
+plot_manhplot("stem_like")
+plot_manhplot("diff")
+
+``` 
+
+``` {r CNV depletion}
+predicted.cell.types <- TCGA.only.GBM.deconvoluted
+#TCGA.GBM.deconvoluted[TCGA.only.GBM.deconvoluted$class_original %in% c("GBM, MES","GBM, RTK I","GBM, RTK II"),]
+predicted.cell.types<-normalize.states.to.one(predicted.cell.types, GBM.malignant.profiles.names)
+
+predicted.cell.types$stem_like = predicted.cell.types$V4_normalized
+predicted.cell.types$diff = predicted.cell.types$V5_normalized + predicted.cell.types$V6_normalized
+
+# De novo CNV detection
+GBM_CNV <- fread("<insert input folder>/datasets/data_cna.txt")
+GBM_CNV <- as.data.frame(GBM_CNV)
+GBM_CNV <- t(GBM_CNV)
+colnames(GBM_CNV) <- GBM_CNV["Hugo_Symbol",]
+GBM_CNV <- GBM_CNV[-1,]
+predicted.cell.types2 <- as.data.frame(predicted.cell.types)
+predicted.cell.types2$TCGA.IDAT  <- format.TCGA.patient.names.to.short(rownames(predicted.cell.types2))
+GBM_CNV <- as.data.frame(GBM_CNV)
+GBM_CNV$TCGA.IDAT <- (rownames(GBM_CNV))
+
+predictions.and.CNV <-merge(predicted.cell.types2,GBM_CNV,by='TCGA.IDAT',all=FALSE)
+
+meta.profiles <- c("stem_like","diff")
+significant.CNV <- matrix(ncol=length(colnames(GBM_CNV)), nrow=length(meta.profiles))
+rownames(significant.CNV) <- meta.profiles
+colnames(significant.CNV) <- colnames(GBM_CNV)
+for(meta.profile.name in meta.profiles){
+  for (gene.name in colnames(GBM_CNV))
+  {
+    no.CNV.group <- predictions.and.CNV[predictions.and.CNV[, gene.name] == " 0",meta.profile.name]
+    high.CNV.group <- predictions.and.CNV[predictions.and.CNV[, gene.name] == "-2",meta.profile.name]
+    if ((length(no.CNV.group)>4) & (length(high.CNV.group) > 4)){
+      ks.pval <- ks.test(no.CNV.group, high.CNV.group,alternative ="greater") 
+      significant.CNV[meta.profile.name,gene.name] <- ks.pval$p.value
+    }
+    else
+    {
+      significant.CNV[meta.profile.name,gene.name] <- 1
+    }
+  }
+}
+
+
+
+print.mvp.genes<-c()
+for(meta.profile.name in meta.profiles){
+  a = names(sort(significant.CNV[meta.profile.name,], decreasing = TRUE)[1:20])
+  print.mvp.genes <- c(print.mvp.genes,a)
+}
+write.table(significant.CNV[,unique(print.mvp.genes)], file = "<insert destination>/CNV_depletion_corr_with_deconvolution.csv"), quote = FALSE, sep = "\t")
+
+
+
+# Map CNV to a genomic region for plotting
+library(Homo.sapiens)
+g <- genes(Homo.sapiens, columns="SYMBOL")
+g<-as.data.frame(g)
+g$middle <- (g$start + g$end) / 2
+
+deconvoluted_DNAme_fraction <- rownames(significant.CNV)
+significant.CNV <- as.data.table(significant.CNV)
+significant.CNV$deconvoluted_DNAme_fraction<-deconvoluted_DNAme_fraction
+significant.CNV.long <- melt(setDT(significant.CNV), id.vars = "deconvoluted_DNAme_fraction", variable.name = "Gene")
+g<- as.data.table(g)
+g$SYMBOL <- as.factor(unlist((g$SYMBOL)))
+significant.CNV.long <- merge(significant.CNV.long, g, by.x = "Gene", by.y = "SYMBOL")
+
+CNV.for.manhattan.plot <- significant.CNV.long[,c('Gene','seqnames','middle','value','deconvoluted_DNAme_fraction')]
+CNV.for.manhattan.plot$seqnames <- gsub("^.{0,3}", "", CNV.for.manhattan.plot$seqnames)
+CNV.for.manhattan.plot <- CNV.for.manhattan.plot[CNV.for.manhattan.plot$seqnames %in% c("1","2","3","4","5","6","7","8","9","10","11","12","13","14","15","16","17","18","19","20","21","22"),]
+CNV.for.manhattan.plot$seqnames <- as.numeric((CNV.for.manhattan.plot$seqnames))
+
+write.csv(CNV.for.manhattan.plot[CNV.for.manhattan.plot$value < 0.14],file=<insert destination>))
+
+library(forcats)
+plot_manhplot <- function(state.name){
+  
+gwas_data <- CNV.for.manhattan.plot[CNV.for.manhattan.plot$deconvoluted_DNAme_fraction == state.name,c('Gene','seqnames','middle','value')]
+colnames(gwas_data) <- c("Gene","chr","bp","pval")
+data_cum <- gwas_data %>% 
+  group_by(chr) %>% 
+  summarise(max_bp = max(bp)) %>% 
+  mutate(bp_add = lag(cumsum(max_bp), default = 0)) %>% 
+  dplyr::select(chr, bp_add)
+
+gwas_data <- gwas_data %>% 
+  inner_join(data_cum, by = "chr") %>% 
+  mutate(bp_cum = bp + bp_add)
+
+axis_set <- gwas_data %>% 
+  group_by(chr) %>% 
+  summarize(center = mean(bp_cum))
+
+ylim <- gwas_data %>% 
+  filter(pval == min(pval)) %>% 
+  mutate(ylim = abs(floor(log10(pval))) + 2) %>% 
+  pull(ylim)
+
+sig <- 5e-8
+
+
+ggplot(gwas_data, aes(x = bp_cum, y = pval)) 
+
+manhplot <- ggplot(gwas_data, aes(x = bp_cum, y = -log10(pval), 
+                                  color = as_factor(chr))) +
+  geom_hline(yintercept = -log10(sig), color = "grey40", linetype = "dashed") + 
+  geom_line(alpha = 0.75) +
+  scale_x_continuous(label = axis_set$chr, breaks = axis_set$center) +
+  scale_y_continuous(expand = c(0, 0), limits = c(0, 4.5)) +
+  scale_color_manual(values = rep(c("#276FBF", "#183059"), unique(length(axis_set$chr)))) +
+  scale_size_continuous(range = c(0.5, 3)) +
+  labs(x = NULL, 
+       y = expression(-log[10](p))) +  # Use expression for the axis title
+  theme_minimal() +
+  theme( 
+    legend.position = "none",
+    panel.grid.major.x = element_blank(),
+    panel.grid.minor.x = element_blank(),
+    axis.title.y = element_text(size = 14),  # Adjust the size as needed
+    axis.text.x = element_text(angle = 90, size = 12, vjust = 0.5)
+  )
+  ggsave(<insert destination>, manhplot, width = 5.5, height = 2.5, dpi = 300)
+
+
+}
+plot_manhplot("stem_like")
+plot_manhplot("diff")
+
+``` 
+
+
+``` {r SNV}
+# De novo SNV detection
+GBM_SNV <- openxlsx::read.xlsx("<insert input folder>/datasets/data_mutations.short.dcast.vh240424.xlsx")
+
+GBM_SNV <- as.data.frame(GBM_SNV)
+rownames(GBM_SNV) <- GBM_SNV$Tumor_Sample_Barcode
+GBM_SNV[, -1] <- ifelse(is.na(GBM_SNV[, -1]), 0, 1)
+GBM_SNV_names = colnames(GBM_SNV)[-1]
+
+predicted.cell.types2 <- as.data.frame(predicted.cell.types)
+predicted.cell.types2$TCGA.IDAT  <- format.TCGA.patient.names.to.short(rownames(predicted.cell.types2))
+GBM_SNV <- as.data.frame(GBM_SNV)
+GBM_SNV$TCGA.IDAT <- (rownames(GBM_SNV))
+
+predictions.and.SNV <-merge(predicted.cell.types2,GBM_SNV,by='TCGA.IDAT',all=FALSE)
+
+meta.profiles <- c("stem_like","diff")
+significant.SNV <- matrix(ncol=length(GBM_SNV_names), nrow=length(meta.profiles))
+rownames(significant.SNV) <- meta.profiles
+colnames(significant.SNV) <- GBM_SNV_names
+for(meta.profile.name in meta.profiles){
+  for (gene.name in GBM_SNV_names)
+  {
+    no.SNV.group <- predictions.and.SNV[predictions.and.SNV[, gene.name] == 0,meta.profile.name]
+    high.SNV.group <- predictions.and.SNV[predictions.and.SNV[, gene.name] == 1,meta.profile.name]
+    if ((length(no.SNV.group)>4) & (length(high.SNV.group) > 4)){
+      ks.pval <- ks.test(no.SNV.group, high.SNV.group,alternative ="less") 
+      significant.SNV[meta.profile.name,gene.name] <- ks.pval$p.value
+    }
+    else
+    {
+      significant.SNV[meta.profile.name,gene.name] <- 1
+    }
+  }
+}
+
+
+
+print.mvp.genes<-c()
+for(meta.profile.name in meta.profiles){
+  a = names(sort(significant.SNV[meta.profile.name,], decreasing = TRUE)[1:20])
+  print.mvp.genes <- c(print.mvp.genes,a)
+}
+write.table(significant.SNV[,unique(na.omit(print.mvp.genes))], file = "<insert input folder>/significant_SNV.csv"), quote = FALSE, sep = "\t")
+
+``` 
+
+
+``` {r fig.dim = c(30, 2.5), fig.align = 'right'}
+
+require(ComplexHeatmap)
+require(circlize)
+library(ComplexHeatmap, warn.conflicts = FALSE)
+
+col_fun_white_to_black_0_to_1 = colorRamp2(c(0, 1), c("white", "black"))
+col_fun_white_to_green_0_to_1 = colorRamp2(c(0, 1), c("white", "green"))
+col_fun_white_to_blue_0_to_1 = colorRamp2(c(0, 1), c("white", "blue"))
+col_fun_white_to_red_0_to_1 = colorRamp2(c(0, 1), c("white", "red"))
+col_fun_white_to_black_0_to_110 = colorRamp2(c(0, 110), c("white", "Purple"))
+
+all.samples <- TCGA.only.GBM.deconvoluted
+#all.samples <- all.samples[TCGA.only.GBM.deconvoluted$class_original %in% c("GBM, MES","GBM, RTK I","GBM, RTK II"),]
+all.samples$case <- rownames(all.samples)
+
+# Wang (TCGA re clasifying)
+gbm.wang.annot <- read.table("<insert input folder>/datasets/Wang_Table_S5.txt", sep="\t", header = 1)
+gbm.wang.annot$sampleId <- gsub(x = gbm.wang.annot$TCGA_barcode, pattern = "\\.", replacement = "-") 
+Transcriptome_Subtype_2017 <- unlist(plyr::mapvalues(substr(all.samples$case,1,nchar(all.samples$case)-1), from=format.TCGA.patient.names.to.short3(gbm.wang.annot$sampleId), to=gbm.wang.annot$Group,warn_missing=F))
+Transcriptome_Subtype_2017[!Transcriptome_Subtype_2017 %in% unique(gbm.wang.annot$Group)] <- NA
+all.samples$Transcriptome_Subtype_2017 = Transcriptome_Subtype_2017
+
+# Map to DKFZ classifier's classification
+capper.classifier.for.tcga <- read.table("<insert input folder>/datasets/tcga_gbmlgg_689samples_pred.csv",sep = ",", header = TRUE)
+capper.classifier.for.tcga$TCGA_patient_name <- format.TCGA.patient.names.to.short3(capper.classifier.for.tcga$TCGA.identifier)
+all.samples$Capper_et_al_classification <- unlist(plyr::mapvalues(all.samples$case, from=capper.classifier.for.tcga$TCGA_patient_name, to=capper.classifier.for.tcga$Classification,warn_missing=F))
+
+all.samples$Capper_et_al <- unlist(plyr::mapvalues(all.samples$Capper_et_al_classification, from=c("GLIOMA_NORM_HI","NORM_CBM","NORM_HEMI","NORM_CORPCAL","PTPR_B","GBM_pedRTK","PXA","GBM_HGG_MID","GBM_RTK_MYCN","GBM_LYMPH_HI","CNS_NB","LGG_MYB","PA_CORT","EPN_PF_SE","NORM_HYPOTHAL","NORM_PONS","HGNET_BCOR","cPXA","GBM_IDH", "GBM_G34", "DNET", "GG", "PA_INF", "CPC", "GBM_K27", "DIG2"), to=c("NORMAL","NORMAL","NORMAL","NORMAL","other tumor","other tumor", "other tumor","other tumor","other tumor","other tumor","other tumor","other tumor","other tumor","other tumor","NORMAL","NORMAL","other tumor","other tumor","other tumor","other tumor","other tumor","other tumor","other tumor","other tumor","other tumor","other tumor"),warn_missing=F))
+
+# Add classification annotations
+TCGA.classification <- as.data.frame(fread("<insert input folder>/datasets/TCGA_classification.csv"))
+TCGA.classification.Ceccarelli <- TCGA.classification[, c("Case","Transcriptome Subtype","Pan-Glioma RNA Expression Cluster","Pan-Glioma DNA Methylation Cluster","Age (years at diagnosis)","Gender","Grade","MGMT promoter status")]
+colnames(TCGA.classification.Ceccarelli) <- c("Case","Transcriptome_Subtype","RNA_Expression_Cluster","DNA_Methylation_Cluster","Age (years at diagnosis)","Gender","Grade","MGMT promoter status")
+all.samples$Transcriptome_Subtype <- unlist(plyr::mapvalues(format.TCGA.patient.names.to.short(all.samples$case), from=TCGA.classification.Ceccarelli$Case, to=TCGA.classification.Ceccarelli$Transcriptome_Subtype,warn_missing=F))
+all.samples$RNA_Expression_Cluster <- unlist(plyr::mapvalues(format.TCGA.patient.names.to.short(all.samples$case), from=TCGA.classification.Ceccarelli$Case, to=TCGA.classification.Ceccarelli$RNA_Expression_Cluster,warn_missing=F))
+all.samples$DNA_Methylation_Cluster <- unlist(plyr::mapvalues(format.TCGA.patient.names.to.short(all.samples$case), from=TCGA.classification.Ceccarelli$Case, to=TCGA.classification.Ceccarelli$DNA_Methylation_Cluster,warn_missing=F))
+all.samples$Grade <- unlist(plyr::mapvalues(format.TCGA.patient.names.to.short(all.samples$case), from=TCGA.classification.Ceccarelli$Case, to=TCGA.classification.Ceccarelli$Grade,warn_missing=F))
+all.samples$Gender <- unlist(plyr::mapvalues(format.TCGA.patient.names.to.short(all.samples$case), from=TCGA.classification.Ceccarelli$Case, to=TCGA.classification.Ceccarelli$Gender,warn_missing=F))
+all.samples$Age <- as.numeric(unlist(plyr::mapvalues(format.TCGA.patient.names.to.short(all.samples$case), from=TCGA.classification.Ceccarelli$Case, to=TCGA.classification.Ceccarelli$`Age (years at diagnosis)`,warn_missing=F)))
+TCGA.classification.Ceccarelli <- as.data.frame(fread("<insert input folder>/datasets/TCGA_classification.csv"))
+all.samples$BRAF_V600E <- as.numeric(unlist(plyr::mapvalues(format.TCGA.patient.names.to.short(all.samples$case), from=TCGA.classification.Ceccarelli$Case, to=TCGA.classification.Ceccarelli$`BRAF V600E status`,warn_missing=F)))
+all.samples$ESTIMATE_stromal_score <- as.numeric(unlist(plyr::mapvalues(format.TCGA.patient.names.to.short(all.samples$case), from=TCGA.classification.Ceccarelli$Case, to=TCGA.classification.Ceccarelli$`ESTIMATE stromal score`,warn_missing=F)))
+all.samples$ESTIMATE_immune_score <- as.numeric(unlist(plyr::mapvalues(format.TCGA.patient.names.to.short(all.samples$case), from=TCGA.classification.Ceccarelli$Case, to=TCGA.classification.Ceccarelli$`ESTIMATE immune score`,warn_missing=F)))
+all.samples$ESTIMATE_combined_score <- as.numeric(unlist(plyr::mapvalues(format.TCGA.patient.names.to.short(all.samples$case), from=TCGA.classification.Ceccarelli$Case, to=TCGA.classification.Ceccarelli$`ESTIMATE combined score`,warn_missing=F)))
+all.samples$Histology <- as.numeric(unlist(plyr::mapvalues(format.TCGA.patient.names.to.short(all.samples$case), from=TCGA.classification.Ceccarelli$Case, to=TCGA.classification.Ceccarelli$`Histology`,warn_missing=F)))
+all.samples$Telomere_Maintenance <- as.numeric(unlist(plyr::mapvalues(format.TCGA.patient.names.to.short(all.samples$case), from=TCGA.classification.Ceccarelli$Case, to=TCGA.classification.Ceccarelli$`Telomere Maintenance`,warn_missing=F)))
+all.samples$Telomere_length_estimate_normal <- as.numeric(unlist(plyr::mapvalues(format.TCGA.patient.names.to.short(all.samples$case), from=TCGA.classification.Ceccarelli$Case, to=TCGA.classification.Ceccarelli$`Telomere length estimate in blood normal (Kb)`,warn_missing=F)))
+all.samples$Telomere_length_estimate_tumor <- as.numeric(unlist(plyr::mapvalues(format.TCGA.patient.names.to.short(all.samples$case), from=TCGA.classification.Ceccarelli$Case, to=TCGA.classification.Ceccarelli$`Telomere length estimate in tumor (Kb)`,warn_missing=F)))
+
+
+# CNV annotation
+GBM_CNV <- openxlsx::read.xlsx("<insert input folder>/datasets/data_cna.short.dcast.vh240424.xlsx")
+GBM_SNV <- openxlsx::read.xlsx("<insert input folder>/datasets/data_mutations.short.dcast.vh240424.xlsx")
+
+
+GBM_CNV <- as.data.frame(GBM_CNV)
+rownames(GBM_CNV) <- GBM_CNV$X1
+GBM_CNV_highlights <- GBM_CNV[,c("CDK4","CDKN2A","CDKN2B","EGFR","MDM2","MDM4","PDGFRA","PTEN","RB1")]
+all.samples$MDM4_CNV <- as.numeric(unlist(plyr::mapvalues(format.TCGA.patient.names.to.short(all.samples$case), from=rownames(GBM_CNV_highlights), to=GBM_CNV_highlights[,"MDM4"],warn_missing=F)))
+all.samples$EGFR_CNV <- as.character(as.numeric(unlist(plyr::mapvalues(format.TCGA.patient.names.to.short(all.samples$case), from=rownames(GBM_CNV_highlights), to=GBM_CNV_highlights[,"EGFR"],warn_missing=F))))
+all.samples$CDK4_CNV <- as.character(as.numeric(unlist(plyr::mapvalues(format.TCGA.patient.names.to.short(all.samples$case), from=rownames(GBM_CNV_highlights), to=GBM_CNV_highlights[,"CDK4"],warn_missing=F))))
+all.samples$PDGFRA_CNV <- as.character(as.numeric(unlist(plyr::mapvalues(format.TCGA.patient.names.to.short(all.samples$case), from=rownames(GBM_CNV_highlights), to=GBM_CNV_highlights[,"PDGFRA"],warn_missing=F))))
+all.samples$MDM2_CNV <- as.character(as.numeric(unlist(plyr::mapvalues(format.TCGA.patient.names.to.short(all.samples$case), from=rownames(GBM_CNV_highlights), to=GBM_CNV_highlights[,"MDM2"],warn_missing=F))))
+all.samples$CDKN2A_CNV <- as.character(as.numeric(unlist(plyr::mapvalues(format.TCGA.patient.names.to.short(all.samples$case), from=rownames(GBM_CNV_highlights), to=GBM_CNV_highlights[,"CDKN2A"],warn_missing=F))))
+all.samples$CDKN2B_CNV <- as.character(as.numeric(unlist(plyr::mapvalues(format.TCGA.patient.names.to.short(all.samples$case), from=rownames(GBM_CNV_highlights), to=GBM_CNV_highlights[,"CDKN2B"],warn_missing=F))))
+all.samples$PTEN_CNV <- as.character(as.numeric(unlist(plyr::mapvalues(format.TCGA.patient.names.to.short(all.samples$case), from=rownames(GBM_CNV_highlights), to=GBM_CNV_highlights[,"PTEN"],warn_missing=F))))
+all.samples$RB1_CNV <- as.character(as.numeric(unlist(plyr::mapvalues(format.TCGA.patient.names.to.short(all.samples$case), from=rownames(GBM_CNV_highlights), to=GBM_CNV_highlights[,"RB1"],warn_missing=F))))
+all.samples$SOX2_CNV <- as.numeric(unlist(plyr::mapvalues(all.samples$case, from=predictions.and.CNV$TCGA.identifier, to=predictions.and.CNV$SOX2,warn_missing=F)))
+
+
+
+GBM_SNV <- as.data.frame(GBM_SNV)
+rownames(GBM_SNV) <- GBM_SNV$Tumor_Sample_Barcode
+GBM_SNV[, -1] <- ifelse(is.na(GBM_SNV[, -1]), 0, 1)
+
+all.samples$ATRX_SNV <- as.numeric(unlist(plyr::mapvalues(format.TCGA.patient.names.to.short(all.samples$case), from=rownames(GBM_SNV), to=GBM_SNV[,"ATRX"],warn_missing=F)))
+all.samples$EGFR_SNV <- as.character(as.numeric(unlist(plyr::mapvalues(format.TCGA.patient.names.to.short(all.samples$case), from=rownames(GBM_SNV), to=GBM_SNV[,"EGFR"],warn_missing=F))))
+all.samples$NF1_SNV <- as.character(as.numeric(unlist(plyr::mapvalues(format.TCGA.patient.names.to.short(all.samples$case), from=rownames(GBM_SNV), to=GBM_SNV[,"NF1"],warn_missing=F))))
+all.samples$PIK3CA_SNV <- as.character(as.numeric(unlist(plyr::mapvalues(format.TCGA.patient.names.to.short(all.samples$case), from=rownames(GBM_SNV), to=GBM_SNV[,"PIK3CA"],warn_missing=F))))
+all.samples$PIK3R1_SNV <- as.character(as.numeric(unlist(plyr::mapvalues(format.TCGA.patient.names.to.short(all.samples$case), from=rownames(GBM_SNV), to=GBM_SNV[,"PIK3R1"],warn_missing=F))))
+all.samples$PTEN_SNV <- as.character(as.numeric(unlist(plyr::mapvalues(format.TCGA.patient.names.to.short(all.samples$case), from=rownames(GBM_SNV), to=GBM_SNV[,"PTEN"],warn_missing=F))))
+all.samples$RB1_SNV <- as.character(as.numeric(unlist(plyr::mapvalues(format.TCGA.patient.names.to.short(all.samples$case), from=rownames(GBM_SNV), to=GBM_SNV[,"RB1"],warn_missing=F))))
+all.samples$TP53_SNV <- as.character(as.numeric(unlist(plyr::mapvalues(format.TCGA.patient.names.to.short(all.samples$case), from=rownames(GBM_SNV), to=GBM_SNV[,"TP53"],warn_missing=F))))
+
+# Calculate differentiation trajectory
+all.samples$DNAme_diff <- all.samples$V5 + all.samples$V6
+all.samples$DNAme_stem <- all.samples$V4
+all.samples$DNAme_diff_score = all.samples$DNAme_diff - all.samples$DNAme_stem
+all.samples$V5mV6 = all.samples$V5 - all.samples$V6
+
+all.samples$DNAme_diff_score_r <- -all.samples$DNAme_diff_score
+#all.samples <-all.samples[-order(all.samples$DNAme_diff_score)]
+ann <- data.frame(all.samples[,c("V4","V6","V5","immune","Capper_et_al","class_after_purify","DNA_Methylation_Cluster","Transcriptome_Subtype","Transcriptome_Subtype_2017","RNA_Expression_Cluster", "EGFR_CNV","MDM4_CNV","SOX2_CNV","PDGFRA_CNV","CDK4_CNV","NF1_SNV","TP53_SNV")])
+colnames(ann) <- c("Malignnat1 Stem","Malignant2 Intermediate Differentiation","Malignant3 Extreme Differentiation","Immune Component","Capper_et_al","class_after_purify",'DNA_Methylation_Cluster',"Transcriptome_Subtype","Transcriptome_Subtype_2017","RNA_Expression_Cluster", "EGFR_CNV","MDM4_CNV","SOX2_CNV","PDGFRA_CNV","CDK4_CNV","NF1_SNV","TP53_SNV")
+colours <- list('DNA_Methylation_Cluster' = c('LGm4' = 'red', 'LGm5' = 'blue',"LGm6" = 'yellow','LGm1' = "grey1","LGm2" = "grey4","LGm3" = "black"),'Transcriptome_Subtype' = c("CL"="red","ME"="green","NE"="yellow","PN"="blue"),
+"RNA_Expression_Cluster" = c("LGr1"="blue","LGr2"="green","LGr3"="yellow","LGr4"="red"),
+"Capper_et_al" = c("GBM_MES"="green","GBM_RTK1"="blue","GBM_RTK2"="red","NORMAL"="lightgrey","other tumor"="lightgrey"),
+"class_after_purify" = c("GBM, MES"="green","GBM, RTK I"="blue","GBM, RTK II"="red","unclass"="lightgrey"),
+"Grade" = c("G2" = "yellow","G3"="orange","G4"="red"),
+"Transcriptome_Subtype_2017" =  c("CL"="red","MS"="green","NE"="yellow","PN"="blue"),
+"Gender" = c("male"="purple","female"="pink"), "Malignant3 Extreme Differentiation" = col_fun_white_to_black_0_to_1, "Malignant2 Intermediate Differentiation" = col_fun_white_to_black_0_to_1, "Malignnat1 Stem" = col_fun_white_to_black_0_to_1,"Age" = col_fun_white_to_black_0_to_110,"Immune Component" = col_fun_white_to_black_0_to_1,
+"EGFR_CNV" = c("-2" = 'red', "-1" = 'white',"0" ='white',"1" = "white","2" = "black","NA" = "lightgrey"),
+"MDM4_CNV" = c("-2" = 'red', "-1" = 'white',"0" ='white',"1" = "white","2" = "black","NA" = "lightgrey"),
+"SOX2_CNV" = c("-2" = 'red', "-1" = 'white',"0" ='white',"1" = "white","2" = "black","NA" = "lightgrey"),
+"CDK4_CNV" = c("-2" = 'red', "-1" = 'white',"0" ='white',"1" = "white","2" = "black","NA" = "lightgrey"),
+"PDGFRA_CNV" = c("-2" = 'red', "-1" = 'white',"0" ='white',"1" = "white","2" = "black","NA" = "lightgrey"),
+"NF1_SNV" = c("0" = 'white', "1" = "black","NA" = "lightgrey"),
+"TP53_SNV" = c("0" = 'white', "1" = "black","NA" = "lightgrey")
+)
+colAnn <- HeatmapAnnotation(df = ann,
+  which = 'col',
+  col = colours,
+  annotation_width = unit(c(1, 8), 'cm'),
+  gap = unit(1, 'mm'),
+  show_legend = c(FALSE, FALSE, FALSE, FALSE,TRUE, TRUE,TRUE, TRUE, TRUE, FALSE,  FALSE, FALSE,FALSE,FALSE,FALSE,FALSE,FALSE,FALSE,FALSE,FALSE,FALSE,FALSE,FALSE,FALSE))
+
+col_fun = colorRamp2(c(-1, 0, 1), c("red", "white", "blue"))
+hmap <- Heatmap(
+  as.matrix(t(all.samples[,c("DNAme_diff_score_r")])),
+  name = "diff",
+  col = col_fun,
+  show_row_names = TRUE,
+  show_column_names = FALSE,
+  cluster_rows = FALSE,
+  cluster_columns = TRUE,
+  show_column_dend = FALSE,
+  show_row_dend = FALSE,
+  row_dend_reorder = FALSE,
+  column_dend_reorder = TRUE,
+  #clustering_method_rows = "ward.D2",
+  #clustering_method_columns = "ward.D2",
+  width = unit(100, "mm"), 
+  height = unit(6, "mm"), 
+  bottom_annotation=colAnn)
+
+pdf(file="<insert destination>/harmonize.pdf")
+draw(hmap, heatmap_legend_side="left", annotation_legend_side="bottom", height = unit(53, "mm"), width = unit(600, "mm"))
+dev.off()
+``` 
+
+
+
+``` {r DNA methylation and Transcription differnetiation trajectory figure 3 panel G}
+library(Seurat)
+
+meta.profiles.names = c("V4","V5","V6")
+predicted.cell.types <- TCGA.only.GBM.deconvoluted
+predicted.cell.types <- as.data.frame(normalize.states.to.one(predicted.cell.types, meta.profiles.names)) 
+predicted.cell.types$V_diff_normalized <- predicted.cell.types$V5_normalized + predicted.cell.types$V6_normalized
+predicted.cell.types$DNAme_diff = predicted.cell.types$V4 - predicted.cell.types$V5 - predicted.cell.types$V6
+
+# Read RNA data
+TCGA.bulk.RNA <- readRDS(file = "<insert input folder>/datasets/GBMLGG.rnaseqv2.rds")
+colnames(TCGA.bulk.RNA) <- format.TCGA.patient.names.to.short3(colnames(TCGA.bulk.RNA))
+
+# Filter to GBMs only 
+TCGA.bulk.RNA <- (TCGA.bulk.RNA[,intersect(rownames(TCGA.only.GBM.deconvoluted),colnames(TCGA.bulk.RNA))])
+write.table(TCGA.bulk.RNA,file = "<insert input folder>/datasets/GBM.rnaseqv2.csv",quote = F, sep = "\t")
+
+# run /Calc_bulk_RNA_enrichment.ipynb
+
+# Read RNA scores
+GBM.RNA.program.scores <- read.table("<insert input folder>/datasets/GBM.program.scores.csv", sep = "\t", header = 1, row.names = 1)
+
+# Shared patients between the RNA and DNAme
+intersect.tcga.patient.names <- intersect(rownames(predicted.cell.types),rownames(GBM.RNA.program.scores))
+dim(predicted.cell.types[intersect.tcga.patient.names,])
+dim(GBM.RNA.program.scores[intersect.tcga.patient.names,])
+
+predicted.cell.types <- predicted.cell.types[intersect.tcga.patient.names,]
+GBM.RNA.program.scores <- GBM.RNA.program.scores[intersect.tcga.patient.names,]
+
+predicted.bulk.RNA <- cbind(predicted.cell.types,GBM.RNA.program.scores)
+
+library(ggpubr)
+
+
+# Plot purity estimates by deconvolution vs ABSOLUTE (DNA sequencing)
+corr.value <- cor(predicted.bulk.RNA$DNAme_diff,predicted.bulk.RNA$diff, method = "pearson", use="complete.obs")
+
+ggplot(predicted.bulk.RNA, aes(x=DNAme_diff, y=diff)) + geom_point(size=3)  + 
+  theme_minimal() + ylab("RNA based deconvoluted differentiation") + xlab("DNA methylation based deconvoluted differentiation") + ggtitle(paste0("differentiation\ncorr = ",sprintf("%.2f", corr.value),"\nn = ",dim(predicted.bulk.RNA)[1])) + guides(colour = guide_legend(ncol = 2, override.aes = list(size=5)))  
+
+ggsave("<insert destination folder>/TCGA_diff_omic_corr.pdf", width = 6, height = 4)
+
+
+``` 
+
+
+``` {r reclassification enriched with CNV}
+
+predictions.and.CNV2 <- predictions.and.CNV[(predictions.and.CNV$class_after_purify != "unclass"),]   
+
+reclassified.as.RTKI <- predictions.and.CNV2[(predictions.and.CNV2$category != "unclass") &(predictions.and.CNV2$class_original == "GBM, MES") & (predictions.and.CNV2$class_after_purify == "GBM, RTK I"),]
+
+reclassified.as.RTKII <- predictions.and.CNV2[(predictions.and.CNV2$category != "unclass") &(predictions.and.CNV2$class_original == "GBM, MES") & (predictions.and.CNV2$class_after_purify == "GBM, RTK II"),]
+
+round(sum(reclassified.as.RTKI$PDGFRA == " 2") / dim(reclassified.as.RTKI)[1],2)
+round(sum(reclassified.as.RTKII$PDGFRA == " 2")/ dim(reclassified.as.RTKII)[1],2)
+
+round(sum(reclassified.as.RTKI$EGFR == " 2")/ dim(reclassified.as.RTKI)[1],2)
+round(sum(reclassified.as.RTKII$EGFR == " 2")/ dim(reclassified.as.RTKII)[1],2)
+
+round(sum(reclassified.as.RTKI$CDK4 == " 2") / dim(reclassified.as.RTKI)[1],2)
+round(sum(reclassified.as.RTKII$CDK4 == " 2")/ dim(reclassified.as.RTKII)[1],2)
+
+
+round(sum(reclassified.as.RTKI$KIF5A == " 2") / dim(reclassified.as.RTKI)[1],2)
+round(sum(reclassified.as.RTKII$KIF5A == " 2")/ dim(reclassified.as.RTKII)[1],2)
+
+
+round(sum(reclassified.as.RTKI$B4GALNT1 == " 2") / dim(reclassified.as.RTKI)[1],2)
+round(sum(reclassified.as.RTKII$B4GALNT1 == " 2")/ dim(reclassified.as.RTKII)[1],2)
+
+round(sum(reclassified.as.RTKI$ARHGEF25 == " 2") / dim(reclassified.as.RTKI)[1],2)
+round(sum(reclassified.as.RTKII$ARHGEF25 == " 2")/ dim(reclassified.as.RTKII)[1],2)
+
+
+predictions.and.CNV2 <- predictions.and.CNV[(predictions.and.CNV$class_after_purify != "unclass"),]   
+
+reclassified.as.RTKI <- predictions.and.CNV2[ (predictions.and.CNV2$class_after_purify == "GBM, RTK I"),]
+
+reclassified.as.RTKII <- predictions.and.CNV2[ (predictions.and.CNV2$class_after_purify == "GBM, RTK II"),]
+
+round(sum(reclassified.as.RTKI$PDGFRA == " 2") / dim(reclassified.as.RTKI)[1],2)
+round(sum(reclassified.as.RTKII$PDGFRA == " 2")/ dim(reclassified.as.RTKII)[1],2)
+
+round(sum(reclassified.as.RTKI$EGFR == " 2")/ dim(reclassified.as.RTKI)[1],2)
+round(sum(reclassified.as.RTKII$EGFR == " 2")/ dim(reclassified.as.RTKII)[1],2)
+
+round(sum(reclassified.as.RTKI$CDK4 == " 2") / dim(reclassified.as.RTKI)[1],2)
+round(sum(reclassified.as.RTKII$CDK4 == " 2")/ dim(reclassified.as.RTKII)[1],2)
+
+
+round(sum(reclassified.as.RTKI$KIF5A == " 2") / dim(reclassified.as.RTKI)[1],2)
+round(sum(reclassified.as.RTKII$KIF5A == " 2")/ dim(reclassified.as.RTKII)[1],2)
+
+
+
+predictions.and.CNV2 <- predictions.and.CNV[(predictions.and.CNV$class_after_purify != "unclass"),]   
+
+reclassified.as.RTKI <- predictions.and.CNV2[(predictions.and.CNV2$category != "unclass") &(predictions.and.CNV2$class_original == "GBM, RTK II") & (predictions.and.CNV2$class_after_purify == "GBM, RTK I"),]
+
+reclassified.as.RTKII <- predictions.and.CNV2[(predictions.and.CNV2$category != "unclass") &(predictions.and.CNV2$class_original == "GBM, RTK I") & (predictions.and.CNV2$class_after_purify == "GBM, RTK II"),]
+
+round(sum(reclassified.as.RTKI$PDGFRA == " 2") / dim(reclassified.as.RTKI)[1],2)
+round(sum(reclassified.as.RTKII$PDGFRA == " 2")/ dim(reclassified.as.RTKII)[1],2)
+
+round(sum(reclassified.as.RTKI$EGFR == " 2")/ dim(reclassified.as.RTKI)[1],2)
+round(sum(reclassified.as.RTKII$EGFR == " 2")/ dim(reclassified.as.RTKII)[1],2)
+
+round(sum(reclassified.as.RTKI$CDK4 == " 2") / dim(reclassified.as.RTKI)[1],2)
+round(sum(reclassified.as.RTKII$CDK4 == " 2")/ dim(reclassified.as.RTKII)[1],2)
+
+
+
+
+```
